@@ -6,6 +6,8 @@ cask "bitwarden"
 cask "claude"
 # Terminal-based AI coding assistant
 cask "claude-code"
+# OpenAI's coding agent that runs in your terminal
+cask "codex"
 # Collaborative team software
 cask "figma"
 # App to manage access to corporate apps, data, and resources
