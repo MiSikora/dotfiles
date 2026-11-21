@@ -1,6 +1,6 @@
 # Manage team projects and tasks
 cask "asana"
-# Desktop password and login vault
+# Open source desktop password manager with encrypted vault and autofilling
 cask "bitwarden"
 # Anthropic's official Claude AI desktop app
 cask "claude"
