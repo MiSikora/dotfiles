@@ -52,3 +52,8 @@
 	gpgSign = true
 [help]
 	autocorrect = prompt
+[credential "https://dub.duckduckgo.com"]
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
+[url "https://dub.duckduckgo.com/"]
+	insteadOf = git@dub.duckduckgo.com:
