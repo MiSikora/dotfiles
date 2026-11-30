@@ -57,8 +57,6 @@ brew "libtiff"
 brew "lsd"
 # Language Server for the Lua language
 brew "lua-language-server"
-# MCP server for actions of quack-enabled Android apps
-brew "misikora/tap/quack-mcp", trusted: true
 # Ambitious Vim-fork focused on extensibility and agility
 brew "neovim"
 # Manage multiple Node.js versions
@@ -110,6 +108,8 @@ brew "zsh-syntax-highlighting"
 
 # Password manager that keeps all passwords secure behind one password
 cask "1password"
+# Command-line interface for Android app development with AI agents
+cask "android-cli"
 # Command-line tools for building and debugging Android apps
 cask "android-commandlinetools"
 # Android SDK component
