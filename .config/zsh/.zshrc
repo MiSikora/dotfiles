@@ -28,7 +28,7 @@ source "$HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
 source "$ZDOTDIR/fzf.zsh"
 
 # Allow Ctrl-S for fzf-git stashes
-[[ -t 0 ]] && stty -ixon
+unsetopt flow_control
 
 # Atuin history widgets (atuin owns history; don't persist zsh's own)
 evalcache atuin init zsh
