@@ -18,7 +18,7 @@ window-padding-y = 8,0
 
 confirm-close-surface = false
 
-# Homebrew (bsync) owns updates
+# Homebrew (brew_sync) owns updates
 auto-update = off
 
 # Global terminal

@@ -20,7 +20,7 @@ export MANPAGER="nvim +Man!"
 export SHELL_SESSIONS_DISABLE=1
 
 # Source the cached output of a slow init command instead of running it every time
-# (bsync clears the cache)
+# (brew_sync and mise_sync clear the cache)
 evalcache() {
   local dir="$XDG_CACHE_HOME/zsh/evalcache"
   local name="${(j:_:)@}"

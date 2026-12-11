@@ -6,8 +6,7 @@ set -euo pipefail
 : "${XDG_CACHE_HOME:=$HOME/.cache}"
 : "${DOTFILES_GIT:=$HOME/projects/dotfiles.git}"
 : "${GNUPGHOME:=$XDG_CONFIG_HOME/gnupg}"
-: "${HOMEBREW_PREFIX:=/opt/homebrew}"
-export XDG_CONFIG_HOME XDG_CACHE_HOME DOTFILES_GIT GNUPGHOME HOMEBREW_PREFIX
+export XDG_CONFIG_HOME XDG_CACHE_HOME DOTFILES_GIT GNUPGHOME
 
 section() {
   echo ""
@@ -101,11 +100,14 @@ section "Homebrew setup"
 if ! command -v brew >/dev/null 2>&1; then
   info "Installing Homebrew"
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  if [[ -x "/opt/homebrew/bin/brew" ]]; then
-    info "Configuring Homebrew in PATH for this session"
-    export PATH="/opt/homebrew/bin:$PATH"
-  fi
-  eval "$(/opt/homebrew/bin/brew shellenv)"
+  # Apple silicon prefix first, then Intel
+  for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [[ -x "$brew_bin" ]]; then
+      info "Configuring Homebrew in PATH for this session"
+      eval "$("$brew_bin" shellenv)"
+      break
+    fi
+  done
 
   if ! command -v brew >/dev/null 2>&1; then
     fail "Homebrew not found"

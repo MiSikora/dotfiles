@@ -24,8 +24,11 @@ set -a
 [[ -n "$DOTFILES_PROFILE" && -r "$XDG_CONFIG_HOME/secret/$DOTFILES_PROFILE.env" ]] && source "$XDG_CONFIG_HOME/secret/$DOTFILES_PROFILE.env"
 set +a
 
-# Homebrew
-evalcache /opt/homebrew/bin/brew shellenv
+# Homebrew (Apple silicon prefix first, then Intel)
+for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  [[ -x "$brew_bin" ]] && { evalcache "$brew_bin" shellenv; break }
+done
+unset brew_bin
 
 # Homebrew config
 export HOMEBREW_BUNDLE_FILE_GLOBAL="$XDG_CONFIG_HOME/homebrew/brewfile"
@@ -40,7 +43,7 @@ export GNUPGHOME="$XDG_CONFIG_HOME/gnupg"
 export DOTFILES_GIT="$HOME/projects/dotfiles.git"
 
 # Android SDK
-export ANDROID_HOME="$HOME/Library/Android/sdk"
+[[ -d "$HOME/Library/Android/sdk" ]] && export ANDROID_HOME="$HOME/Library/Android/sdk"
 
 # Preferred tools (user bin first: path_helper moved it to the end; mise runtimes beat Homebrew's)
 typeset -U path PATH
