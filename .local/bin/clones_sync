@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -z ${XDG_CONFIG_HOME:-} ]]; then
+  echo "XDG_CONFIG_HOME must be set" >&2
+  exit 1
+fi
+
+# Fast-forward a clone (--force accepts upstream tags that moved, like catppuccin's `latest`)
+pull() {
+  git -C "$1" pull --ff-only --force --quiet
+  git -C "$1" submodule update --init --recursive --quiet
+}
+
+# Clone a repository on first run, fast-forward it afterwards
+clone_or_pull() {
+  local url="$1"
+  local dir="$2"
+
+  if [[ -d "$dir/.git" ]]; then
+    pull "$dir"
+  else
+    git clone --quiet "$url" "$dir"
+  fi
+}
+
+# fzf-git (sourced by zsh/fzf.zsh)
+clone_or_pull https://github.com/junegunn/fzf-git.sh.git "$XDG_CONFIG_HOME/fzf/fzf-git"
+
+# tpm and the plugins listed in tmux/tmux.conf
+tpm_dir="$XDG_CONFIG_HOME/tmux/plugins/tpm"
+clone_or_pull https://github.com/tmux-plugins/tpm "$tpm_dir"
+"$tpm_dir/bin/install_plugins"
+# tpm's own update_plugins exits 0 when a plugin fails to update, so pull each one here
+for plugin_dir in "$XDG_CONFIG_HOME"/tmux/plugins/*/; do
+  pull "$plugin_dir"
+done
+
+# gh extensions
+gh_extensions=(
+  "github/gh-stack"
+)
+
+installed_extensions="$(gh extension list)"
+for gh_extension in "${gh_extensions[@]}"; do
+  if ! grep -Fq "$gh_extension" <<<"$installed_extensions"; then
+    gh extension install "$gh_extension"
+  fi
+done
+gh extension upgrade --all

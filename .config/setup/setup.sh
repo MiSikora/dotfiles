@@ -215,61 +215,10 @@ else
   success "GitHub token already imported"
 fi
 
-section "gh setup"
+section "Git clones setup"
 
-gh_extensions=(
-  "github/gh-stack"
-)
-
-for gh_extension in "${gh_extensions[@]}"; do
-  if gh extension list | grep -Fq "$gh_extension"; then
-    success "gh extension $gh_extension already installed"
-  else
-    info "Installing gh extension $gh_extension"
-    gh extension install "$gh_extension"
-
-    if ! gh extension list | grep -Fq "$gh_extension"; then
-      fail "Failed to install gh extension $gh_extension"
-    else
-      success "gh extension $gh_extension installed"
-    fi
-  fi
-done
-
-section "fzf-git setup"
-
-fzf_git_dir="$XDG_CONFIG_HOME/fzf/fzf-git"
-if [[ ! -d "$fzf_git_dir" ]]; then
-  info "Installing fzf-git"
-  git clone https://github.com/junegunn/fzf-git.sh.git "$fzf_git_dir"
-
-  if [[ ! -d "$fzf_git_dir" ]]; then
-    fail "Failed to install fzf-git"
-  else
-    success "fzf-git installed"
-  fi
-else
-  success "fzf-git already installed"
-fi
-
-section "tmux setup"
-
-tpm_dir="$XDG_CONFIG_HOME/tmux/plugins/tpm"
-if [[ ! -d "$tpm_dir" ]]; then
-  info "Installing tpm"
-  git clone https://github.com/tmux-plugins/tpm "$tpm_dir"
-
-  if [[ ! -d "$tpm_dir" ]]; then
-    fail "Failed to install tpm"
-  fi
-
-  info "Installing tpm plugins"
-  # shellcheck source=../tmux/plugins/tpm/bin/install_plugins
-  source "$XDG_CONFIG_HOME/tmux/plugins/tpm/bin/install_plugins"
-  success "tpm installed"
-else
-  success "tpm already installed"
-fi
+"$HOME/.local/bin/clones_sync"
+success "fzf-git, tmux plugins and gh extensions installed"
 
 section "Runtimes setup"
 
