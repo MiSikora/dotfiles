@@ -43,7 +43,7 @@ _fzf_git_wrap_widget() {
   zle -N "$widget"
 }
 
-# Dotfiles-aware widget registration
+# Dotfiles-aware widget registration (skips widgets that fzf-git renamed or dropped)
 for widget in \
   fzf-git-files-widget \
   fzf-git-branches-widget \
@@ -55,6 +55,7 @@ for widget in \
   fzf-git-each_ref-widget \
   fzf-git-worktrees-widget
 do
+  (( $+functions[$widget] )) || continue
   _fzf_git_wrap_widget "$widget"
 done
 
