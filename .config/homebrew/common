@@ -57,22 +57,16 @@ brew "libtiff"
 brew "lsd"
 # Language Server for the Lua language
 brew "lua-language-server"
+# Polyglot runtime manager (asdf rust clone)
+brew "mise"
 # Ambitious Vim-fork focused on extensibility and agility
 brew "neovim"
-# Manage multiple Node.js versions
-brew "nvm"
-# Cryptography and SSL/TLS Toolkit
-brew "openssl@3"
 # PDF rendering library (based on the xpdf-3.0 code base)
 brew "poppler"
 # Theme for zsh
 brew "powerlevel10k"
-# Python version management
-brew "pyenv"
 # Python Language Server for the Language Server Protocol
 brew "python-lsp-server"
-# Ruby version manager
-brew "rbenv"
 # Search tool like grep and The Silver Searcher
 brew "ripgrep"
 # Extremely fast Python linter, written in Rust

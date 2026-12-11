@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Match what zsh/.zshenv and zsh/.zprofile set, for a fresh machine without them
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
+: "${XDG_CACHE_HOME:=$HOME/.cache}"
 : "${DOTFILES_GIT:=$HOME/projects/dotfiles.git}"
 : "${GNUPGHOME:=$XDG_CONFIG_HOME/gnupg}"
 : "${HOMEBREW_PREFIX:=/opt/homebrew}"
-export XDG_CONFIG_HOME DOTFILES_GIT GNUPGHOME HOMEBREW_PREFIX
+export XDG_CONFIG_HOME XDG_CACHE_HOME DOTFILES_GIT GNUPGHOME HOMEBREW_PREFIX
 
 section() {
   echo ""
@@ -270,61 +271,10 @@ else
   success "tpm already installed"
 fi
 
-section "rbenv setup"
+section "Runtimes setup"
 
-ruby_version="$(cat "$XDG_CONFIG_HOME"/rbenv/version)"
-if [[ $(rbenv version-name global) != "$ruby_version" ]]; then
-  info "Installing Ruby $ruby_version"
-  rbenv install "$ruby_version"
-  rbenv global "$ruby_version"
-  rbenv rehash
-
-  if [[ $(rbenv version-name global) != "$ruby_version" ]]; then
-    fail "Failed to install Ruby $ruby_version"
-  else
-    success "Installed Ruby $ruby_version"
-  fi
-else
-  success "Ruby $ruby_version already installed"
-fi
-
-section "pyenv setup"
-
-python_version="$(cat "$XDG_CONFIG_HOME"/pyenv/version)"
-if [[ $(pyenv version-name global) != "$python_version" ]]; then
-  info "Installing Python $python_version"
-  pyenv install "$python_version"
-  pyenv global "$python_version"
-  pyenv rehash
-
-  if [[ $(pyenv version-name global) != "$python_version" ]]; then
-    fail "Failed to install Python $python_version"
-  else
-    success "Installed Python $python_version"
-  fi
-else
-  success "Python $python_version already installed"
-fi
-
-section "nvm setup"
-
-node_version="$(cat "$XDG_CONFIG_HOME"/nvm/version)"
-export NVM_DIR="$HOME/.nvm"
-[ -s "$HOMEBREW_PREFIX/opt/nvm/nvm.sh" ] && \. "$HOMEBREW_PREFIX/opt/nvm/nvm.sh"
-[ -s "$HOMEBREW_PREFIX/opt/nvm/etc/bash_completion.d/nvm" ] && \. "$HOMEBREW_PREFIX/opt/nvm/etc/bash_completion.d/nvm"
-if [[ $(nvm alias default) != *"$node_version"* ]]; then
-  info "Installing Node $node_version"
-  nvm install "$node_version"
-  nvm alias default "$node_version"
-
-  if [[ $(nvm alias default) != *"$node_version"* ]]; then
-    fail "Failed to install Node $node_version"
-  else
-    success "Installed Node $node_version"
-  fi
-else
-  success "Node $node_version already installed"
-fi
+"$HOME/.local/bin/mise_sync"
+success "Runtimes installed"
 
 section "rustup setup"
 
@@ -353,38 +303,6 @@ if ! rustup component list --installed | grep -q '^rust-analyzer'; then
 else
   success "rust-analyzer already installed"
 fi
-
-section "Packages setup"
-
-install_packages() {
-  local name="$1"
-  local file="$2"
-  shift 2
-  local packages=()
-
-  if [[ -r "$file" ]]; then
-    while IFS= read -r package; do
-      [[ -z "$package" || "$package" == \#* ]] && continue
-      packages+=("$package")
-    done <"$file"
-  fi
-
-  if [[ ${#packages[@]} -eq 0 ]]; then
-    success "No $name packages to install"
-    return 0
-  fi
-
-  info "Installing $name packages: ${packages[*]}"
-  "$@" "${packages[@]}"
-  success "$name packages installed"
-}
-
-install_packages npm "$XDG_CONFIG_HOME/nvm/packages" npm install -g
-install_packages pip "$XDG_CONFIG_HOME/pyenv/packages" pip install
-install_packages gem "$XDG_CONFIG_HOME/rbenv/packages" gem install
-install_packages cargo "$XDG_CONFIG_HOME/cargo/packages" cargo install
-pyenv rehash
-rbenv rehash
 
 section "zsh setup"
 

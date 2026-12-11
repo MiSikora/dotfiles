@@ -42,10 +42,11 @@ export DOTFILES_GIT="$HOME/projects/dotfiles.git"
 # Android SDK
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 
-# Preferred tools (user bin first: path_helper moved it to the end)
+# Preferred tools (user bin first: path_helper moved it to the end; mise runtimes beat Homebrew's)
 typeset -U path PATH
 path=(
   "$XDG_LOCAL_HOME/bin"
+  "$XDG_DATA_HOME/mise/shims"
   "$HOMEBREW_PREFIX/opt/sqlite/bin"
   "$HOMEBREW_PREFIX/opt/curl/bin"
   "$HOMEBREW_PREFIX/opt/rustup/bin"
@@ -60,27 +61,3 @@ if [[ -n "${DOTFILES_JAVA_VERSION:-}" ]]; then
   [[ -d "$graalvm_home" ]] && export GRAALVM_HOME="$graalvm_home"
   unset java_home graalvm_home
 fi
-
-# rbenv
-evalcache rbenv init - --no-rehash zsh
-
-# pyenv
-evalcache pyenv init - --no-rehash zsh
-
-# nvm
-# Fast path: the pinned Node goes on PATH directly and nvm loads on first use.
-# Fallback: load nvm fully so Node still works when the pinned version is missing.
-export NVM_DIR="$HOME/.nvm"
-node_bin="$NVM_DIR/versions/node/v$(<"$XDG_CONFIG_HOME/nvm/version")/bin"
-if [[ -d "$node_bin" ]]; then
-  path=("$node_bin" $path)
-  nvm() {
-    unfunction nvm
-    source "$HOMEBREW_PREFIX/opt/nvm/nvm.sh" --no-use
-    nvm "$@"
-  }
-else
-  print -u2 "Node $(<"$XDG_CONFIG_HOME/nvm/version") is not installed, run: nvm_update $(<"$XDG_CONFIG_HOME/nvm/version")"
-  source "$HOMEBREW_PREFIX/opt/nvm/nvm.sh"
-fi
-unset node_bin

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -z ${XDG_CACHE_HOME:-} ]]; then
+  echo "XDG_CACHE_HOME must be set" >&2
+  exit 1
+fi
+
+# Install the runtimes and tools pinned in mise/config.toml, then move "latest" tools forward
+mise install
+mise upgrade
+mise reshim
+
+# Cached shell init output (see evalcache in zsh/.zshenv) may be stale after upgrades
+evalcache_dir="$XDG_CACHE_HOME/zsh/evalcache"
+[[ -d "$evalcache_dir" ]] && rm -r -- "$evalcache_dir"
+
+exit 0

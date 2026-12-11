@@ -4,13 +4,7 @@ tmux/plugins/*
 captureone/*
 gnupg/*
 karabiner/*
-pyenv/*
-!pyenv/packages
-rbenv/*
-!rbenv/packages
 nvim/nvim-pack-lock.json
-nvm/*
-!nvm/packages
 zsh/*
 !zsh/.zshrc
 !zsh/.zprofile
