@@ -22,7 +22,6 @@ confirm-close-surface = false
 auto-update = off
 
 # Global terminal
-keybind = global:option+space=toggle_quick_terminal
 quick-terminal-position = right
 quick-terminal-size = 75%
 quick-terminal-animation-duration = 0
