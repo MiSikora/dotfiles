@@ -29,7 +29,22 @@ perform.setParam(NSAppleEventDescriptor(string: "toggle_quick_terminal"), forKey
 perform.setParam(firstTerminal, forKeyword: code("GonT"))
 
 do {
-  _ = try perform.sendEvent(options: [.waitForReply], timeout: 2)
+  // Ghostty reports a failed action in the reply instead of failing the send
+  let reply = try perform.sendEvent(options: [.waitForReply], timeout: 2)
+  if let errorNumber = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value, errorNumber != 0 {
+    let message = reply.paramDescriptor(forKeyword: keyErrorString)?.stringValue ?? ""
+    FileHandle.standardError.write("ghostty_quick_terminal: Ghostty error \(errorNumber) \(message)\n".data(using: .utf8)!)
+    // -1743: no Automation permission yet. Raw events can't show the consent prompt, osascript can.
+    // Allow it once and the next press takes the fast path.
+    if errorNumber == -1743 {
+      let osascript = Process()
+      osascript.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+      osascript.arguments = ["-e", "tell application id \"\(bundleID)\" to count windows"]
+      try osascript.run()
+      osascript.waitUntilExit()
+    }
+    exit(1)
+  }
   // Opening from another app leaves the quick terminal without keyboard focus until Ghostty activates.
   // When Ghostty is already in front, the toggle is a close, and Ghostty hands focus back itself.
   if !wasFront { _ = try event("misc", "actv").sendEvent(options: [.waitForReply], timeout: 2) }
