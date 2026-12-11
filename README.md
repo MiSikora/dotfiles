@@ -9,16 +9,22 @@ bash ~/.config/setup/setup.sh
 
 The script asks for the profile (`home` or `work`), installs the Xcode Command Line Tools and
 Homebrew, runs the Brewfile for the profile, clones the dotfiles as a bare repository, imports the
-GPG keys and decrypts `~/.config/secret`, installs `gh-stack`, `fzf-git` and `tpm`, pins Ruby,
-Python, Node and Rust, installs the global packages listed in `~/.config/{nvm,pyenv,rbenv,cargo}/packages`,
-and makes Homebrew's zsh the login shell. Open a new terminal afterwards.
+GPG keys and decrypts `~/.config/secret`, then runs the same sync scripts as `dotsync` (except
+`brew_sync`) and makes Homebrew's zsh the login shell. Open a new terminal afterwards.
 
 ## Updating
 
-`psync` updates everything: Homebrew (`brew_sync`), then global npm, pip, gem and Rust packages
-(`npm_sync`, `pip_sync`, `gem_sync`, `rust_sync`). Each script can also be run on its own.
+After `git pull`, `dotsync` brings the Mac in line with the repository. It runs, stopping at the
+first failure:
 
-Neovim installs its plugins and tree-sitter parsers on first start.
+- `brew_sync`: Homebrew packages from the profile's Brewfile
+- `mise_sync`: Node, Python, Ruby and global npm tools from `~/.config/mise/config.toml`
+- `rust_sync`: the stable Rust toolchain and rust-analyzer
+- `clones_sync`: `fzf-git`, `tpm` with its plugins, and `gh` extensions
+- `nvim_sync`: Neovim plugins at the revisions in `~/.config/nvim/nvim-pack-lock.json`
+
+Each script can also be run on its own. Change a runtime version in `~/.config/mise/config.toml`;
+the npm tools there track `latest`.
 
 ## macOS config
 
