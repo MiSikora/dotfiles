@@ -55,6 +55,7 @@ path=(
   "$HOMEBREW_PREFIX/opt/rustup/bin"
   $path
 )
+[[ "$DOTFILES_PROFILE" == work ]] && path=("$XDG_LOCAL_HOME/bin/work" $path)
 
 # Java defaults (JDK bundle paths are predictable; `jdk` switches versions by hand)
 if [[ -n "${DOTFILES_JAVA_VERSION:-}" ]]; then
