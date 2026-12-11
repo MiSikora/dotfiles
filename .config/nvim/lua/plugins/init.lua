@@ -149,3 +149,40 @@ vim.api.nvim_create_user_command("DepsClean", function()
 end, {
   desc = "Delete plugins that are no longer in the config",
 })
+
+vim.api.nvim_create_user_command("DepsRestore", function()
+  -- Plugins on disk that the config no longer lists
+  local unused = {}
+  for _, plugin in ipairs(vim.pack.get(nil, { info = false })) do
+    if not plugin.active then
+      table.insert(unused, plugin.spec.name)
+    end
+  end
+  if #unused > 0 then
+    vim.pack.del(unused)
+  end
+
+  -- vim.pack.update only logs failures, so compare every plugin with the lockfile afterwards
+  local lockfile = vim.fn.stdpath("config") .. "/nvim-pack-lock.json"
+  local locked = vim.json.decode(table.concat(vim.fn.readfile(lockfile), "\n")).plugins
+
+  vim.pack.update(nil, { force = true, target = "lockfile" })
+
+  -- `rev` from vim.pack.get() mirrors the lockfile, so ask Git what is checked out
+  local mismatched = {}
+  for _, plugin in ipairs(vim.pack.get(nil, { info = false })) do
+    local head = vim.trim(vim.system({ "git", "rev-parse", "HEAD" }, { cwd = plugin.path }):wait().stdout or "")
+    local entry = locked[plugin.spec.name]
+    locked[plugin.spec.name] = nil
+    if not entry or entry.rev ~= head then
+      table.insert(mismatched, plugin.spec.name)
+    end
+  end
+  -- Whatever is left in the lockfile failed to install
+  vim.list_extend(mismatched, vim.tbl_keys(locked))
+  if #mismatched > 0 then
+    error("Plugins not at their lockfile revision: " .. table.concat(mismatched, ", "))
+  end
+end, {
+  desc = "Check out every plugin at its lockfile revision and delete unused ones",
+})

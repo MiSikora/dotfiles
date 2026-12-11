@@ -230,6 +230,11 @@ section "Rust setup"
 "$HOME/.local/bin/rust_sync"
 success "Rust toolchain installed"
 
+section "Neovim plugins setup"
+
+"$HOME/.local/bin/nvim_sync"
+success "Neovim plugins installed"
+
 section "zsh setup"
 
 brew_zsh="$(brew --prefix)/bin/zsh"

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Check out every Neovim plugin at its revision in nvim/nvim-pack-lock.json (installing missing ones)
+# and delete plugins the config no longer lists. cquit makes a failure exit non-zero.
+nvim --headless \
+  -c 'lua local ok, err = pcall(vim.cmd.DepsRestore); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit(1) end' \
+  -c 'qall'

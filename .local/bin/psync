@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Update everything: Homebrew first, then mise runtimes and tools, Rust and git clones
-for sync in brew_sync mise_sync rust_sync clones_sync; do
+# Update everything: Homebrew first, then mise runtimes and tools, Rust, git clones and Neovim plugins
+for sync in brew_sync mise_sync rust_sync clones_sync nvim_sync; do
   printf "\n\033[1;33m%s\033[0m\n" "$sync"
   "$sync"
 done
