@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Update the toolchain and its components (rust-analyzer, rustfmt, clippy, ...)
+# Install the stable toolchain on a fresh machine (`rustup default` reports stable even when it is missing)
+if ! grep -q 'default' <<<"$(rustup toolchain list)"; then
+  rustup default stable
+fi
+
+# Update the toolchain and its components (rustfmt, clippy, ...), then add rust-analyzer if missing
 rustup update
+rustup component add rust-analyzer
