@@ -109,7 +109,7 @@
                                 },
                                 "to": [
                                     {
-                                        "shell_command": "osascript -e 'tell application \"Ghostty\"' -e 'set wasFront to frontmost' -e 'perform action \"toggle_quick_terminal\" on first terminal' -e 'if not wasFront then activate' -e 'end tell'"
+                                        "shell_command": "b=\"$HOME/.config/karabiner/ghostty_quick_terminal\"; [ \"$b\" -nt \"$b.swift\" ] || swiftc -O -o \"$b\" \"$b.swift\"; \"$b\""
                                     }
                                 ]
                             }
