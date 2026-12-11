@@ -1,3 +1,6 @@
+# Rust implementation of Jsonnet language
+brew "jrsonnet"
+
 # Manage team projects and tasks
 cask "asana"
 # Open source desktop password manager with encrypted vault and autofilling

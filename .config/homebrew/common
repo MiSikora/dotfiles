@@ -104,8 +104,6 @@ brew "zsh-syntax-highlighting"
 
 # Password manager that keeps all passwords secure behind one password
 cask "1password"
-# Command-line interface for Android app development with AI agents
-cask "android-cli"
 # Command-line tools for building and debugging Android apps
 cask "android-commandlinetools"
 # Android SDK component
