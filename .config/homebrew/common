@@ -1,3 +1,4 @@
+tap "duckduckgo/android-quack", "https://github.com/duckduckgo/android-quack.git"
 tap "graalvm/tap", trusted: true
 tap "mdogan/zulu", trusted: true
 tap "misikora/tap", trusted: true
@@ -17,6 +18,8 @@ brew "bundletool"
 brew "cloc"
 # Get a file from an HTTP, HTTPS or FTP server
 brew "curl"
+# Run debug actions in Android apps
+brew "duckduckgo/android-quack/quack"
 # Perl lib for reading and writing EXIF metadata
 brew "exiftool"
 # Simple, fast and user-friendly alternative to find
