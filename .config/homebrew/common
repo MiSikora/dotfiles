@@ -1,4 +1,4 @@
-tap "duckduckgo/android-quack", "https://github.com/duckduckgo/android-quack.git"
+tap "duckduckgo/android-quack", "https://github.com/duckduckgo/android-quack.git", trusted: true
 tap "graalvm/tap", trusted: true
 tap "mdogan/zulu", trusted: true
 tap "misikora/tap", trusted: true
