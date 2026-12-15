@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# git tidy: delete local branches that are already merged, fast-forward trunk branches,
+# drop gh-stack tracking for stacks whose branches are gone, and prune stale worktrees.
+#
+# A branch is deleted when it is merged into origin/<default branch>, when GitHub has a
+# merged PR for it whose head matches the local branch (squash merges), or when it is a
+# local-only branch whose name matches an agent pattern (git config tidy.agentPattern,
+# multi-valued; defaults below). Branches whose remote is gone without a merged PR, other
+# local-only branches, playground branches
+# (*/playground/*), trunk branches, the current branch and branches checked out in a
+# worktree are never deleted.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: git tidy [-n|--dry-run] [-y|--yes]
+
+  -n, --dry-run   show what would happen, change nothing
+  -y, --yes       don't ask for confirmation
+EOF
+}
+
+dry_run=0
+assume_yes=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -n | --dry-run) dry_run=1 ;;
+  -y | --yes) assume_yes=1 ;;
+  -h | --help)
+    usage; exit 0
+    ;;
+  *)
+    echo "git tidy: unknown option '$1'" >&2
+    usage >&2; exit 2
+    ;;
+  esac
+  shift
+done
+
+git rev-parse --git-dir >/dev/null
+common_dir="$(git rev-parse --git-common-dir)"
+
+echo "Fetching origin..."
+git fetch --prune --quiet origin
+
+trunk="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+trunk="${trunk#origin/}"
+[ -n "$trunk" ] || trunk=develop
+current="$(git branch --show-current)"
+worktree_branches="$(git worktree list --porcelain | rg --no-line-number '^branch refs/heads/(.+)$' --replace '$1' || true)"
+
+agent_patterns="$(git config --get-all tidy.agentPattern || printf '%s\n' 'worktree-agent-*' 'claude/*' 'codex/*' 'scratch/*' 'tmp/*')"
+
+is_agent_branch() {
+  local pattern
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] || continue
+    # shellcheck disable=SC2254
+    case "$1" in $pattern) return 0 ;; esac
+  done <<<"$agent_patterns"
+  return 1
+}
+
+have_gh=0
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then have_gh=1; fi
+
+is_protected() {
+  case "$1" in
+  "$trunk" | develop | main | master) return 0 ;;
+  */playground/* | playground/*) return 0 ;;
+  esac
+  [ "$1" = "$current" ] && return 0
+  rg --quiet --line-regexp --fixed-strings -- "$1" <<<"$worktree_branches" && return 0
+  return 1
+}
+
+# Prints "<pr number>" when GitHub has a merged PR for the branch whose head is the local tip.
+merged_pr_for() {
+  [ "$have_gh" = 1 ] || return 1
+  local branch="$1" sha prs
+  sha="$(git rev-parse "refs/heads/$branch")"
+  prs="$(gh pr list --head "$branch" --state merged --limit 20 --json number,headRefOid \
+    --jq ".[] | select(.headRefOid == \"$sha\") | .number" 2>/dev/null)" || return 1
+  [ -n "$prs" ] || return 1
+  echo "${prs%%$'\n'*}"
+}
+
+delete_list=()
+delete_reason=()
+skipped=()
+while IFS='|' read -r branch upstream track; do
+  is_protected "$branch" && continue
+  if git merge-base --is-ancestor "refs/heads/$branch" "origin/$trunk" 2>/dev/null; then
+    delete_list+=("$branch")
+    delete_reason+=("merged into origin/$trunk")
+  elif pr="$(merged_pr_for "$branch")"; then
+    delete_list+=("$branch")
+    delete_reason+=("PR #$pr merged")
+  elif [ -z "$upstream" ] && ! git show-ref --verify --quiet "refs/remotes/origin/$branch" && is_agent_branch "$branch"; then
+    delete_list+=("$branch")
+    delete_reason+=("local-only agent branch")
+  elif [ "$track" = "[gone]" ]; then
+    skipped+=("$branch (remote branch deleted, but no merged PR matches it)")
+  fi
+done < <(git for-each-ref refs/heads --format='%(refname:short)|%(upstream:short)|%(upstream:track)')
+
+# Trunk branches that are behind origin and can be fast-forwarded.
+ff_list=()
+for b in "$trunk" develop main master; do
+  git show-ref --verify --quiet "refs/heads/$b" || continue
+  git show-ref --verify --quiet "refs/remotes/origin/$b" || continue
+  case " ${ff_list[*]-} " in *" $b "*) continue ;; esac
+  [ "$(git rev-parse "refs/heads/$b")" = "$(git rev-parse "refs/remotes/origin/$b")" ] && continue
+  git merge-base --is-ancestor "refs/heads/$b" "refs/remotes/origin/$b" && ff_list+=("$b")
+done
+
+# gh-stack stacks with none of their branches left after the deletions.
+stack_list=()
+stack_file="$common_dir/gh-stack"
+if [ -f "$stack_file" ] && command -v jaq >/dev/null 2>&1; then
+  while IFS='|' read -r number branches; do
+    [ -n "$number" ] || continue
+    left=0
+    for b in $branches; do
+      git show-ref --verify --quiet "refs/heads/$b" || continue
+      case " ${delete_list[*]-} " in *" $b "*) continue ;; esac
+      left=1
+    done
+    [ "$left" = 0 ] && stack_list+=("$number")
+  done < <(jaq -r '.stacks[] | "\(.number)|\([.branches[].branch] | join(" "))"' "$stack_file")
+fi
+
+if [ ${#delete_list[@]} -eq 0 ] && [ ${#ff_list[@]} -eq 0 ] && [ ${#stack_list[@]} -eq 0 ]; then
+  echo "Nothing to tidy."
+else
+  echo
+  i=0
+  while [ "$i" -lt ${#delete_list[@]} ]; do
+    printf '  delete   %-55s %s (%s)\n' "${delete_list[$i]}" "$(git rev-parse --short "refs/heads/${delete_list[$i]}")" "${delete_reason[$i]}"
+    i=$((i + 1))
+  done
+  for b in "${ff_list[@]+"${ff_list[@]}"}"; do
+    printf '  update   %-55s fast-forward to origin/%s\n' "$b" "$b"
+  done
+  for n in "${stack_list[@]+"${stack_list[@]}"}"; do
+    printf '  unstack  #%-54s local tracking only, all its branches are gone\n' "$n"
+  done
+fi
+if [ ${#skipped[@]} -gt 0 ]; then
+  echo
+  echo "Kept (check by hand):"
+  for s in "${skipped[@]}"; do echo "  $s"; done
+fi
+[ "$have_gh" = 1 ] || echo "Note: gh is unavailable, so squash-merged branches were not detected."
+
+if [ "$dry_run" = 1 ]; then
+  echo
+  echo "Dry run, nothing changed."
+  git worktree prune --dry-run --verbose; exit 0
+fi
+if [ ${#delete_list[@]} -eq 0 ] && [ ${#ff_list[@]} -eq 0 ] && [ ${#stack_list[@]} -eq 0 ]; then
+  git worktree prune; exit 0
+fi
+
+if [ "$assume_yes" = 0 ]; then
+  printf '\nProceed? [y/N] '
+  read -r answer
+  case "$answer" in y | Y | yes) ;; *)
+    echo "Aborted."; exit 1
+    ;;
+  esac
+fi
+
+for b in "${delete_list[@]+"${delete_list[@]}"}"; do git branch -D "$b"; done
+for b in "${ff_list[@]+"${ff_list[@]}"}"; do
+  if [ "$b" = "$current" ]; then
+    git merge --ff-only --quiet "origin/$b" && echo "Fast-forwarded $b"
+  else
+    git update-ref "refs/heads/$b" "refs/remotes/origin/$b" && echo "Fast-forwarded $b"
+  fi
+done
+for n in "${stack_list[@]+"${stack_list[@]}"}"; do gh stack unstack "$n" --local; done
+git worktree prune

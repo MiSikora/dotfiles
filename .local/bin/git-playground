@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# git playground <name>: switch to <prefix>/<name>, creating it if needed.
+# The prefix is `git config playground.prefix`, defaulting to "$USER/playground".
+# An existing local branch is checked out; a branch that only exists on origin is checked
+# out tracking it; otherwise a new branch is created from origin/<default branch>.
+# With no name, lists playground branches.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: git playground [<name>] [--from <ref>]
+
+  <name>        playground name; the branch is <prefix>/<name>
+  --from <ref>  start a new playground from <ref> instead of origin/<default branch>
+
+With no name, lists local and remote playground branches.
+Prefix: git config playground.prefix (default: $USER/playground)
+EOF
+}
+
+name=""
+from=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --from)
+    [ $# -ge 2 ] || {
+      usage >&2; exit 2
+    }
+    from="$2"; shift
+    ;;
+  -h | --help)
+    usage; exit 0
+    ;;
+  -*)
+    echo "git playground: unknown option '$1'" >&2
+    usage >&2; exit 2
+    ;;
+  *)
+    [ -z "$name" ] || {
+      usage >&2; exit 2
+    }
+    name="$1"
+    ;;
+  esac
+  shift
+done
+
+prefix="$(git config --get playground.prefix || echo "${USER}/playground")"
+prefix="${prefix%/}"
+
+if [ -z "$name" ]; then
+  echo "Local:"
+  git for-each-ref "refs/heads/$prefix/" --format='  %(refname:short)'
+  echo "Remote:"
+  git for-each-ref "refs/remotes/origin/$prefix/" --format='  %(refname:short)'
+  exit 0
+fi
+
+case "$name" in
+*/playground/*) branch="$name" ;;
+*) branch="$prefix/$name" ;;
+esac
+
+if git show-ref --verify --quiet "refs/heads/$branch"; then
+  exec git switch "$branch"
+fi
+
+git fetch --quiet origin
+if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+  exec git switch --create "$branch" --track "origin/$branch"
+fi
+
+if [ -z "$from" ]; then
+  trunk="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/develop)"
+  from="$trunk"
+fi
+exec git switch --create "$branch" --no-track "$from"
