@@ -90,6 +90,8 @@ brew "sqlite"
 brew "stylua"
 # Change macOS audio source from the command-line
 brew "switchaudio-osx"
+# Easiest, most secure way to use WireGuard and 2FA
+brew "tailscale"
 # Terminal multiplexer
 brew "tmux"
 # Display directories as trees (with optional color/HTML output)
