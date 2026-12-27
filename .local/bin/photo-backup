@@ -25,7 +25,7 @@ class Repository:
     credentials: dict[str, str] = field(repr=False)
 
     def run(self, *args: str, capture: bool = False) -> str:
-        result = subprocess.run(
+        with subprocess.Popen(
             ["restic", *args],
             env={
                 "HOME": str(Path.home()),
@@ -35,9 +35,18 @@ class Repository:
             },
             stdout=subprocess.PIPE if capture else None,
             text=True,
-            check=True,
-        )
-        return result.stdout or ""
+        ) as process:
+            try:
+                output, _ = process.communicate()
+            except KeyboardInterrupt:
+                # The terminal also sent SIGINT to restic. Let it release its lock.
+                process.communicate()
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(
+                    process.returncode, process.args, output
+                )
+            return output or ""
 
     def read_id(self) -> str:
         config = json.loads(self.run("cat", "config", capture=True))
@@ -65,11 +74,16 @@ def main(argv: list[str]) -> int:
     verbose = argv[:1] == ["--verbose"]
     if verbose:
         argv = argv[1:]
-    if argv and argv != ["init"] and argv[0] not in RESTIC_COMMANDS:
-        fail(f"Usage: photo-backup [--verbose] [init|{'|'.join(RESTIC_COMMANDS)}]")
+    if argv and argv != ["init"] and argv[0] not in (*RESTIC_COMMANDS, "cleanup"):
+        fail(
+            f"Usage: photo-backup [--verbose] [init|cleanup|{'|'.join(RESTIC_COMMANDS)}]"
+        )
+
+    if argv[:1] == ["cleanup"] and argv[1:] not in ([], ["--dry-run"]):
+        fail("Usage: photo-backup cleanup [--dry-run]")
 
     repository = load_repository()
-    if verbose or not argv or argv == ["init"]:
+    if verbose or not argv or argv[0] in ("init", "cleanup"):
         print(f"Repository: {repository.location}", flush=True)
 
     if argv == ["init"]:
@@ -85,6 +99,8 @@ def main(argv: list[str]) -> int:
 
     if not argv:
         back_up(repository, load_sources(), verbose=verbose)
+    elif argv[0] == "cleanup":
+        cleanup(repository, dry_run="--dry-run" in argv, verbose=verbose)
     elif verbose or any(
         arg in argv
         for arg in ("--json", "--quiet", "-q", "--verbose", "-v", "-vv", "--help", "-h")
@@ -146,10 +162,15 @@ def load_repository() -> Repository:
     )
 
 
+def photography_root() -> Path:
+    root = Path.home() / "Photography"
+    if root.resolve() != root:
+        fail(f"Use a local folder without symbolic links: {root}")
+    return root
+
+
 def load_sources() -> BackupSources:
-    root = Path(required_env("PHOTO_ROOT")).expanduser()
-    if not root.is_absolute() or root.resolve() != root:
-        fail("Use an absolute PHOTO_ROOT path without symbolic links.")
+    root = photography_root()
 
     live = root / "Catalog/Photography.cocatalog"
     if not (live / DATABASE).is_file():
@@ -293,13 +314,115 @@ def back_up(repository: Repository, sources: BackupSources, *, verbose: bool) ->
         ".DS_Store",
         "--",
         *map(str, sources.paths),
-        capture=not verbose,
+        capture=True,
     )
-    if not verbose:
-        snapshot = re.search(r"^snapshot [a-f0-9]+ saved.*$", output, re.MULTILINE)
-        print(snapshot[0] if snapshot else output.rstrip(), flush=True)
+    if verbose:
+        print(output, end="", flush=True)
     repository.run("check", *([] if verbose else ["--quiet"]))
-    print("✓ Backup and repository check complete.")
+    record_success(repository, output)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    id: str
+    time: str
+    host: str
+    paths: tuple[Path, ...]
+    tags: tuple[str, ...]
+
+
+def snapshots(repository: Repository, *ids: str) -> list[Snapshot]:
+    items = json.loads(repository.run("snapshots", "--json", *ids, capture=True))
+    result = []
+    for item in items:
+        if not re.fullmatch(r"[a-f0-9]{64}", item["id"]):
+            fail("Invalid snapshot ID. Cleanup stopped.")
+        result.append(
+            Snapshot(
+                item["id"],
+                item["time"],
+                item["hostname"],
+                tuple(Path(path) for path in item["paths"]),
+                tuple(item.get("tags") or ()),
+            )
+        )
+    return result
+
+
+def receipt(snapshot: Snapshot) -> Path:
+    return Path.home() / ".local/state/photo-backup" / snapshot.id
+
+
+def record_success(repository: Repository, output: str) -> None:
+    # Restic can save a partial snapshot on read errors. Only record successful runs.
+    match = re.search(r"^snapshot ([a-f0-9]+) saved", output, re.MULTILINE)
+    if not match:
+        fail("Could not identify the new snapshot. It will be kept indefinitely.")
+    saved = snapshots(repository, match[1])
+    if len(saved) != 1 or not saved[0].id.startswith(match[1]):
+        fail("Could not confirm the snapshot ID. No cleanup receipt written.")
+    path = receipt(saved[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(".tmp")
+    pending.write_text(str(time.time()))
+    pending.replace(path)
+    print(f"✓ Snapshot {match[1]} saved and checked.")
+
+
+def expired_snapshots(items: list[Snapshot], root: Path, now: float) -> list[Snapshot]:
+    cutoff = now - 90 * 86400
+    older: dict[str, list[tuple[float, Snapshot]]] = {}
+    for item in items:
+        if item.tags != ("photo",) or root / "Originals" not in item.paths:
+            continue
+        path = receipt(item)
+        if not path.is_file():
+            continue
+        completed = float(path.read_text())
+        if not 0 < completed <= now:
+            fail("Invalid backup completion time. Check the system clock.")
+        if completed < cutoff:
+            older.setdefault(item.host, []).append((completed, item))
+
+    # Keep the last confirmed backup before the cutoff, even after a long gap.
+    expired: list[Snapshot] = []
+    for group in older.values():
+        anchor = max(completed for completed, _ in group)
+        expired.extend(item for completed, item in group if completed < anchor)
+    return expired
+
+
+def cleanup(repository: Repository, *, dry_run: bool, verbose: bool) -> None:
+    root = photography_root()
+    if not scan_folder(root / "Originals", originals=True):
+        fail("Originals is empty. Cleanup stopped.")
+
+    items = snapshots(repository)
+    selected = expired_snapshots(items, root, time.time())
+    if not selected:
+        print("No eligible snapshots. Nothing removed.")
+        return
+
+    ids = [item.id for item in selected]
+    print(f"Remove {len(ids)} snapshots and prune unreferenced data:")
+    for item in selected:
+        print(f"  {item.id[:8]}  {item.time}  {item.host}")
+    print(f"Keep {len(items) - len(ids)} snapshots.")
+    repository.run("forget", "--dry-run", *ids, capture=not verbose)
+    if dry_run:
+        print("Dry run. Nothing removed.")
+        return
+    if input("Type CLEANUP to permanently remove these snapshots: ") != "CLEANUP":
+        fail("Cleanup cancelled.")
+
+    flags = [] if verbose else ["--quiet"]
+    repository.run("check", *flags)
+    if {item.id for item in snapshots(repository)} != {item.id for item in items}:
+        fail("Snapshot list changed. Review the cleanup plan again.")
+    repository.run("forget", *flags, *ids)
+    repository.run("prune", *flags)
+    repository.run("check", *flags)
+    print("✓ Cleanup and repository check complete.")
 
 
 def fail(message: str | OSError) -> NoReturn:
