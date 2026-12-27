@@ -70,6 +70,8 @@ brew "poppler"
 brew "powerlevel10k"
 # Python Language Server for the Language Server Protocol
 brew "python-lsp-server"
+# Fast, efficient and secure backup program
+brew "restic"
 # Search tool like grep and The Silver Searcher
 brew "ripgrep"
 # Extremely fast Python linter, written in Rust
