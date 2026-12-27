@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Ręczna kopia Capture One. Konfiguracja ze zmiennych środowiskowych."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def main():
+    os.umask(0o077)
+    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]}
+    env["RESTIC_PASSWORD"] = os.environ.get("PHOTOGRAPHY_RESTIC_PASSWORD", "")
+    require(env["RESTIC_PASSWORD"], "Ustaw PHOTOGRAPHY_RESTIC_PASSWORD.")
+    if os.environ.get("LOCAL_TEST") == "yes":
+        repo = os.environ.get("PHOTO_TEST_REPOSITORY", "")
+        require(
+            Path(repo).is_absolute(),
+            "Ustaw bezwzględną ścieżkę w PHOTO_TEST_REPOSITORY.",
+        )
+    else:
+        endpoint = os.environ.get("PHOTOGRAPHY_R2_ENDPOINT", "")
+        require(
+            re.fullmatch(
+                r"https://[a-f0-9]{32}(?:\.(?:eu|us|fedramp))?\.r2\.cloudflarestorage\.com/?",
+                endpoint,
+            ),
+            "Sprawdź adres R2 w PHOTOGRAPHY_R2_ENDPOINT.",
+        )
+        repo = f"s3:{endpoint.rstrip('/')}/photography-backup/photo"
+        env["AWS_DEFAULT_REGION"] = "auto"
+        credentials = {
+            "AWS_ACCESS_KEY_ID": "PHOTOGRAPHY_R2_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY": "PHOTOGRAPHY_R2_SECRET_ACCESS_KEY",
+        }
+        for key, source in credentials.items():
+            env[key] = os.environ.get(source, "")
+            require(env[key], f"Ustaw {source}.")
+    env["RESTIC_REPOSITORY"] = repo
+
+    def restic(*args, capture=False):
+        return subprocess.run(
+            ["restic", *args],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE if capture else None,
+        ).stdout
+
+    print("Cel", repo, flush=True)
+    photo_id = os.environ.get("PHOTO_ID")
+    if sys.argv[1:] == ["init"]:
+        require(not photo_id, "Repozytorium już skonfigurowane.")
+        restic("init")
+        print("PHOTO_ID=" + json.loads(restic("cat", "config", capture=True))["id"])
+        return
+    require(photo_id, "Ustaw PHOTO_ID.")
+    require(
+        json.loads(restic("cat", "config", capture=True))["id"] == photo_id,
+        "Identyfikator repozytorium nie pasuje.",
+    )
+    if sys.argv[1:]:
+        require(
+            sys.argv[1] in ("snapshots", "ls", "restore", "check", "stats"),
+            "Dozwolone polecenia dodatkowe to init, snapshots, ls, restore, check i stats.",
+        )
+        restic(*sys.argv[1:])
+        return
+
+    root = Path(os.environ["PHOTO_ROOT"]).expanduser()
+    originals, backups = root / "Originals", root / "Backups"
+    require(
+        root.is_absolute() and root.resolve() == root,
+        "Podaj bezpośrednią ścieżkę bez aliasów.",
+    )
+    for folder in (originals, backups):
+        require(
+            folder.is_dir() and not folder.is_symlink(),
+            f"Brak folderu lub link {folder}",
+        )
+    live = root / "Catalog/Photography.cocatalog"
+    name = "Photography.cocatalogdb"
+    require((live / name).is_file(), "Brak katalogu Photography.")
+    require(not (live / "writelock").exists(), "Zamknij Capture One i sprawdź blokadę.")
+    parent = backups / "Photography"
+    require(not parent.is_symlink(), "Link do folderu kopii.")
+    copies = [
+        p
+        for p in parent.iterdir()
+        if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}", p.name)
+    ]
+    require(copies, "Brak datowanej kopii Photography.")
+    latest = max(copies)
+    db = latest / name
+    created = datetime.strptime(latest.name, "%Y-%m-%d %H.%M.%S").timestamp()
+    require(
+        0 <= time.time() - created < 86400
+        and not latest.is_symlink()
+        and db.is_file()
+        and db.stat().st_size > 0
+        and not db.is_symlink(),
+        "Potrzebna nowa, niepusta kopia bazy z ostatnich 24 godzin.",
+    )
+    sources = [originals, db]
+    adjustments = db.parent / "Adjustments"
+    if adjustments.exists() or adjustments.is_symlink():
+        sources.append(adjustments)
+    else:
+        require(
+            not (live / "Adjustments").exists(),
+            "Brak Adjustments obok bazy. Sprawdź kopię.",
+        )
+        print("UWAGA — bez Adjustments.")
+    library = Path.home() / "Library/Application Support/Capture One"
+    for extra in filter(None, os.environ.get("PHOTO_EXTRAS", "").split(",")):
+        require(
+            re.fullmatch(r"Styles|Style Brushes|Presets[0-9]*", extra),
+            "Sprawdź PHOTO_EXTRAS.",
+        )
+        sources.append(library / extra)
+
+    skip = ("cache", "caches", "exports", "temp", "tmp")
+    count = 0
+    for folder in sources:
+        print(folder)
+        if folder == db:
+            continue
+        require(folder.is_dir() and not folder.is_symlink(), f"Sprawdź folder {folder}")
+        for directory, dirs, files in os.walk(folder, onerror=fail):
+            if folder == originals:
+                for d in dirs:
+                    require(
+                        d.lower() not in skip,
+                        f"Przenieś cache i eksporty poza Originals lub sprawdź nazwę {Path(directory) / d}",
+                    )
+            for item in dirs + files:
+                path = Path(directory) / item
+                require(not path.is_symlink(), f"Link w źródle {path}")
+            if folder == originals:
+                count += sum(
+                    1
+                    for f in files
+                    if not f.startswith(".") and (Path(directory) / f).stat().st_size
+                )
+    require(count, "Pusty Originals.")
+    print("Niepuste pliki w Originals (łącznie z plikami pomocniczymi)", count)
+    require(
+        input(
+            "Świeża kopia, Capture One zamknięty, źródła i prywatny cel sprawdzone? Wpisz TAK: "
+        )
+        == "TAK",
+        "Anulowano.",
+    )
+    filters = ["--exclude", ".DS_Store"]
+    restic("backup", "--group-by", "host", "--tag", "photo", *filters, "--", *sources)
+    restic("check")
+    print("Backup i kontrola struktury zakończone. Zapisz ID udanej migawki.")
+
+
+def fail(error):
+    raise error
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        EOFError,
+        subprocess.CalledProcessError,
+        KeyboardInterrupt,
+    ) as error:
+        sys.exit(
+            f"Brak potwierdzenia sukcesu ({error}). Zachowaj kartę i sprawdź konfigurację."
+        )
