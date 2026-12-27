@@ -1,185 +1,276 @@
 #!/usr/bin/env python3
-"""Ręczna kopia Capture One. Konfiguracja ze zmiennych środowiskowych."""
+from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import NoReturn
+
+REPOSITORY_ID = "PHOTOGRAPHY_RESTIC_REPOSITORY_ID"
+DATABASE = "Photography.cocatalogdb"
+RESTIC_COMMANDS = ("snapshots", "ls", "restore", "check", "stats")
+TEMP_FOLDERS = {"cache", "caches", "exports", "temp", "tmp"}
 
 
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
+@dataclass(frozen=True)
+class Repository:
+    location: str
+    credentials: dict[str, str] = field(repr=False)
 
-
-def main():
-    os.umask(0o077)
-    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]}
-    env["RESTIC_PASSWORD"] = os.environ.get("PHOTOGRAPHY_RESTIC_PASSWORD", "")
-    require(env["RESTIC_PASSWORD"], "Ustaw PHOTOGRAPHY_RESTIC_PASSWORD.")
-    if os.environ.get("LOCAL_TEST") == "yes":
-        repo = os.environ.get("PHOTO_TEST_REPOSITORY", "")
-        require(
-            Path(repo).is_absolute(),
-            "Ustaw bezwzględną ścieżkę w PHOTO_TEST_REPOSITORY.",
-        )
-    else:
-        endpoint = os.environ.get("PHOTOGRAPHY_R2_ENDPOINT", "")
-        require(
-            re.fullmatch(
-                r"https://[a-f0-9]{32}(?:\.(?:eu|us|fedramp))?\.r2\.cloudflarestorage\.com/?",
-                endpoint,
-            ),
-            "Sprawdź adres R2 w PHOTOGRAPHY_R2_ENDPOINT.",
-        )
-        repo = f"s3:{endpoint.rstrip('/')}/photography-backup/photo"
-        env["AWS_DEFAULT_REGION"] = "auto"
-        credentials = {
-            "AWS_ACCESS_KEY_ID": "PHOTOGRAPHY_R2_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY": "PHOTOGRAPHY_R2_SECRET_ACCESS_KEY",
-        }
-        for key, source in credentials.items():
-            env[key] = os.environ.get(source, "")
-            require(env[key], f"Ustaw {source}.")
-    env["RESTIC_REPOSITORY"] = repo
-
-    def restic(*args, capture=False):
-        return subprocess.run(
+    def run(self, *args: str, capture: bool = False) -> str:
+        result = subprocess.run(
             ["restic", *args],
-            env=env,
-            check=True,
+            env={
+                "HOME": str(Path.home()),
+                "PATH": os.environ["PATH"],
+                "RESTIC_REPOSITORY": self.location,
+                **self.credentials,
+            },
             stdout=subprocess.PIPE if capture else None,
-        ).stdout
-
-    print("Cel", repo, flush=True)
-    photo_id = os.environ.get("PHOTO_ID")
-    if sys.argv[1:] == ["init"]:
-        require(not photo_id, "Repozytorium już skonfigurowane.")
-        restic("init")
-        print("PHOTO_ID=" + json.loads(restic("cat", "config", capture=True))["id"])
-        return
-    require(photo_id, "Ustaw PHOTO_ID.")
-    require(
-        json.loads(restic("cat", "config", capture=True))["id"] == photo_id,
-        "Identyfikator repozytorium nie pasuje.",
-    )
-    if sys.argv[1:]:
-        require(
-            sys.argv[1] in ("snapshots", "ls", "restore", "check", "stats"),
-            "Dozwolone polecenia dodatkowe to init, snapshots, ls, restore, check i stats.",
+            text=True,
+            check=True,
         )
-        restic(*sys.argv[1:])
-        return
+        return result.stdout or ""
 
-    root = Path(os.environ["PHOTO_ROOT"]).expanduser()
-    originals, backups = root / "Originals", root / "Backups"
-    require(
-        root.is_absolute() and root.resolve() == root,
-        "Podaj bezpośrednią ścieżkę bez aliasów.",
-    )
-    for folder in (originals, backups):
-        require(
-            folder.is_dir() and not folder.is_symlink(),
-            f"Brak folderu lub link {folder}",
-        )
-    live = root / "Catalog/Photography.cocatalog"
-    name = "Photography.cocatalogdb"
-    require((live / name).is_file(), "Brak katalogu Photography.")
-    require(not (live / "writelock").exists(), "Zamknij Capture One i sprawdź blokadę.")
-    parent = backups / "Photography"
-    require(not parent.is_symlink(), "Link do folderu kopii.")
-    copies = [
-        p
-        for p in parent.iterdir()
-        if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}", p.name)
-    ]
-    require(copies, "Brak datowanej kopii Photography.")
-    latest = max(copies)
-    db = latest / name
-    created = datetime.strptime(latest.name, "%Y-%m-%d %H.%M.%S").timestamp()
-    require(
-        0 <= time.time() - created < 86400
-        and not latest.is_symlink()
-        and db.is_file()
-        and db.stat().st_size > 0
-        and not db.is_symlink(),
-        "Potrzebna nowa, niepusta kopia bazy z ostatnich 24 godzin.",
-    )
-    sources = [originals, db]
-    adjustments = db.parent / "Adjustments"
-    if adjustments.exists() or adjustments.is_symlink():
-        sources.append(adjustments)
+    def read_id(self) -> str:
+        config = json.loads(self.run("cat", "config", capture=True))
+        repository_id = config.get("id") if isinstance(config, dict) else None
+        if not isinstance(repository_id, str) or not repository_id:
+            fail("Restic returned an invalid repository ID.")
+        return repository_id
+
+
+@dataclass(frozen=True)
+class BackupSources:
+    originals: Path
+    database: Path
+    adjustments: Path | None
+    extras: tuple[Path, ...]
+
+    @property
+    def paths(self) -> tuple[Path, ...]:
+        adjustments = (self.adjustments,) if self.adjustments else ()
+        return (self.originals, self.database, *adjustments, *self.extras)
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    if argv and argv != ["init"] and argv[0] not in RESTIC_COMMANDS:
+        fail(f"Usage: photo-backup [init|{'|'.join(RESTIC_COMMANDS)}]")
+
+    repository = load_repository()
+    print(f"Repository: {repository.location}", flush=True)
+
+    if argv == ["init"]:
+        if os.environ.get(REPOSITORY_ID):
+            fail("A repository is already configured.")
+        repository.run("init")
+        print(f"{REPOSITORY_ID}={repository.read_id()}")
+        return 0
+
+    expected_id = required_env(REPOSITORY_ID)
+    if repository.read_id() != expected_id:
+        fail(f"Repository ID mismatch. Check {REPOSITORY_ID} and the R2 endpoint.")
+
+    if argv:
+        repository.run(*argv)
     else:
-        require(
-            not (live / "Adjustments").exists(),
-            "Brak Adjustments obok bazy. Sprawdź kopię.",
-        )
-        print("UWAGA — bez Adjustments.")
-    library = Path.home() / "Library/Application Support/Capture One"
-    for extra in filter(None, os.environ.get("PHOTO_EXTRAS", "").split(",")):
-        require(
-            re.fullmatch(r"Styles|Style Brushes|Presets[0-9]*", extra),
-            "Sprawdź PHOTO_EXTRAS.",
-        )
-        sources.append(library / extra)
+        back_up(repository, load_sources())
 
-    skip = ("cache", "caches", "exports", "temp", "tmp")
-    count = 0
-    for folder in sources:
-        print(folder)
-        if folder == db:
-            continue
-        require(folder.is_dir() and not folder.is_symlink(), f"Sprawdź folder {folder}")
-        for directory, dirs, files in os.walk(folder, onerror=fail):
-            if folder == originals:
-                for d in dirs:
-                    require(
-                        d.lower() not in skip,
-                        f"Przenieś cache i eksporty poza Originals lub sprawdź nazwę {Path(directory) / d}",
-                    )
-            for item in dirs + files:
-                path = Path(directory) / item
-                require(not path.is_symlink(), f"Link w źródle {path}")
-            if folder == originals:
-                count += sum(
-                    1
-                    for f in files
-                    if not f.startswith(".") and (Path(directory) / f).stat().st_size
-                )
-    require(count, "Pusty Originals.")
-    print("Niepuste pliki w Originals (łącznie z plikami pomocniczymi)", count)
-    require(
-        input(
-            "Świeża kopia, Capture One zamknięty, źródła i prywatny cel sprawdzone? Wpisz TAK: "
+    return 0
+
+
+def required_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        fail(f"Set {name} before running photo-backup.")
+    return value
+
+
+def load_repository() -> Repository:
+    if shutil.which("restic") is None:
+        fail("Restic not found. Install it with 'brew install restic'.")
+
+    password = required_env("PHOTOGRAPHY_RESTIC_PASSWORD")
+    if os.environ.get("LOCAL_TEST") == "yes":
+        location = required_env("PHOTO_TEST_REPOSITORY")
+        if not Path(location).is_absolute():
+            fail("PHOTO_TEST_REPOSITORY must be an absolute path.")
+        return Repository(location, {"RESTIC_PASSWORD": password})
+
+    endpoint = required_env("PHOTOGRAPHY_R2_ENDPOINT").removesuffix("/")
+    if not re.fullmatch(
+        r"https://[a-f0-9]{32}(?:\.(?:eu|us|fedramp))?\.r2\.cloudflarestorage\.com",
+        endpoint,
+    ):
+        fail(
+            "Set PHOTOGRAPHY_R2_ENDPOINT to the HTTPS R2 endpoint without a bucket name."
         )
-        == "TAK",
-        "Anulowano.",
+
+    return Repository(
+        location=f"s3:{endpoint}/photography-backup/photo",
+        credentials={
+            "RESTIC_PASSWORD": password,
+            "AWS_DEFAULT_REGION": "auto",
+            "AWS_ACCESS_KEY_ID": required_env("PHOTOGRAPHY_R2_ACCESS_KEY_ID"),
+            "AWS_SECRET_ACCESS_KEY": required_env("PHOTOGRAPHY_R2_SECRET_ACCESS_KEY"),
+        },
     )
-    filters = ["--exclude", ".DS_Store"]
-    restic("backup", "--group-by", "host", "--tag", "photo", *filters, "--", *sources)
-    restic("check")
-    print("Backup i kontrola struktury zakończone. Zapisz ID udanej migawki.")
 
 
-def fail(error):
-    raise error
+def load_sources() -> BackupSources:
+    root = Path(required_env("PHOTO_ROOT")).expanduser()
+    if not root.is_absolute() or root.resolve() != root:
+        fail("Use an absolute PHOTO_ROOT path without symbolic links.")
+
+    live = root / "Catalog/Photography.cocatalog"
+    if not (live / DATABASE).is_file():
+        fail(f"Capture One catalog not found: {live}")
+    if (live / "writelock").exists():
+        fail("Close Capture One and check the catalog lock before backing up.")
+
+    database = latest_database(root / "Backups")
+    adjustments = find_adjustments(database.parent, live)
+
+    library = Path.home() / "Library/Application Support/Capture One"
+    extras = []
+    for name in filter(None, os.environ.get("PHOTO_EXTRAS", "").split(",")):
+        if not re.fullmatch(r"Styles|Style Brushes|Presets[0-9]*", name):
+            fail(
+                "Check PHOTO_EXTRAS. Expected Styles, Style Brushes or a Presets folder."
+            )
+        extras.append(library / name)
+
+    return BackupSources(root / "Originals", database, adjustments, tuple(extras))
+
+
+def find_adjustments(backup: Path, live: Path) -> Path | None:
+    folder = backup / "Adjustments"
+    if folder.exists() or folder.is_symlink():
+        return folder
+    if (live / "Adjustments").exists():
+        fail(f"Missing Adjustments in {backup}. Create a fresh catalog backup.")
+    return None
+
+
+def latest_database(backups: Path) -> Path:
+    catalog = backups / "Photography"
+    if backups.is_symlink() or catalog.is_symlink():
+        fail(f"Use a local backup folder without symbolic links: {catalog}")
+
+    # Never fall back to an older copy if the newest backup is incomplete.
+    copies = [
+        folder
+        for folder in catalog.iterdir()
+        if folder.is_dir()
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}", folder.name)
+    ]
+    if not copies:
+        fail(f"No dated Capture One backup found in {catalog}.")
+
+    latest = max(copies)
+    created = datetime.strptime(latest.name, "%Y-%m-%d %H.%M.%S")
+    if not 0 <= time.time() - created.timestamp() < 24 * 60 * 60:
+        fail(
+            "Create a new catalog backup. The latest copy must be less than 24 hours old."
+        )
+
+    database = latest / DATABASE
+    if (
+        latest.is_symlink()
+        or database.is_symlink()
+        or not database.is_file()
+        or not database.stat().st_size
+    ):
+        fail(f"Expected a non-empty local catalog database at {database}.")
+    return database
+
+
+def scan_folder(folder: Path, *, originals: bool) -> int:
+    if folder.is_symlink() or not folder.is_dir():
+        fail(f"Expected a local directory: {folder}")
+
+    count = 0
+    for directory, dirs, files in os.walk(folder, onerror=fail):
+        parent = Path(directory)
+        for name in dirs + files:
+            if (parent / name).is_symlink():
+                fail(f"Symbolic link in backup source: {parent / name}")
+        if originals:
+            for name in dirs:
+                if name.lower() in TEMP_FOLDERS:
+                    fail(
+                        f"Keep temporary files outside Originals. Check {parent / name}."
+                    )
+            count += sum(
+                1
+                for name in files
+                if not name.startswith(".") and (parent / name).stat().st_size
+            )
+    return count
+
+
+def back_up(repository: Repository, sources: BackupSources) -> None:
+    print("Backup sources:")
+    for path in sources.paths:
+        print(f"  {path}")
+
+    if sources.adjustments is None:
+        print("No Adjustments folder found in the catalog or its backup.")
+
+    count = scan_folder(sources.originals, originals=True)
+    if not count:
+        fail("Originals contains no non-empty files.")
+    if sources.adjustments:
+        scan_folder(sources.adjustments, originals=False)
+    for folder in sources.extras:
+        scan_folder(folder, originals=False)
+
+    print(f"Non-empty files in Originals, including sidecars: {count}")
+    print(
+        "Check the private destination and the catalog backup date. Keep Capture One closed."
+    )
+    if input("Type YES to start the backup: ") != "YES":
+        fail("Backup cancelled.")
+
+    repository.run(
+        "backup",
+        "--group-by",
+        "host",
+        "--tag",
+        "photo",
+        "--exclude",
+        ".DS_Store",
+        "--",
+        *map(str, sources.paths),
+    )
+    repository.run("check")
+    print("Backup and repository check complete. Save the snapshot ID.")
+
+
+def fail(message: str | OSError) -> NoReturn:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (
-        OSError,
-        KeyError,
-        ValueError,
-        EOFError,
-        subprocess.CalledProcessError,
-        KeyboardInterrupt,
-    ) as error:
-        sys.exit(
-            f"Brak potwierdzenia sukcesu ({error}). Zachowaj kartę i sprawdź konfigurację."
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        raise SystemExit(130)
+    except EOFError:
+        fail("Backup cancelled.")
+    except subprocess.CalledProcessError as error:
+        fail(
+            f"Restic {error.cmd[1]} failed with exit code {error.returncode}. Keep the memory card."
         )
+    except (OSError, ValueError) as error:
+        fail(str(error))
