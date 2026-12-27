@@ -62,11 +62,15 @@ class BackupSources:
 
 def main(argv: list[str]) -> int:
     os.umask(0o077)
+    verbose = argv[:1] == ["--verbose"]
+    if verbose:
+        argv = argv[1:]
     if argv and argv != ["init"] and argv[0] not in RESTIC_COMMANDS:
-        fail(f"Usage: photo-backup [init|{'|'.join(RESTIC_COMMANDS)}]")
+        fail(f"Usage: photo-backup [--verbose] [init|{'|'.join(RESTIC_COMMANDS)}]")
 
     repository = load_repository()
-    print(f"Repository: {repository.location}", flush=True)
+    if verbose or not argv or argv == ["init"]:
+        print(f"Repository: {repository.location}", flush=True)
 
     if argv == ["init"]:
         if os.environ.get(REPOSITORY_ID):
@@ -79,10 +83,27 @@ def main(argv: list[str]) -> int:
     if repository.read_id() != expected_id:
         fail(f"Repository ID mismatch. Check {REPOSITORY_ID} and the R2 endpoint.")
 
-    if argv:
+    if not argv:
+        back_up(repository, load_sources(), verbose=verbose)
+    elif verbose or any(
+        arg in argv
+        for arg in ("--json", "--quiet", "-q", "--verbose", "-v", "-vv", "--help", "-h")
+    ):
         repository.run(*argv)
+    elif argv == ["snapshots"]:
+        repository.run("snapshots", "--compact")
+    elif (
+        argv[0] == "restore"
+        and len(argv) > 1
+        and not argv[1].startswith("-")
+        and not any(arg in argv for arg in ("--dry-run", "-n", "--delete"))
+    ):
+        restore(repository, argv)
+    elif argv[0] == "check":
+        repository.run(*argv, "--quiet")
+        print("✓ Repository check passed.")
     else:
-        back_up(repository, load_sources())
+        repository.run(*argv)
 
     return 0
 
@@ -217,7 +238,28 @@ def scan_folder(folder: Path, *, originals: bool) -> int:
     return count
 
 
-def back_up(repository: Repository, sources: BackupSources) -> None:
+def restore(repository: Repository, argv: list[str]) -> None:
+    print(f"Restoring snapshot {argv[1]}...", flush=True)
+    output = repository.run(*argv, capture=True)
+
+    # Restic includes directories in the summary, but only files in the verification count.
+    summary = re.search(r"^Summary: Restored .+$", output, re.MULTILINE)
+    verified = re.search(r"^finished verifying (\d+) files? in ", output, re.MULTILINE)
+    if not summary:
+        print(output, end="")
+        return
+
+    size = re.search(r"\(([^()/]+)\)", summary[0])
+    if verified and size and "skipped" not in summary[0]:
+        unit = "file" if verified[1] == "1" else "files"
+        print(f"✓ Restored and verified {verified[1]} {unit} ({size[1]})")
+    else:
+        print(summary[0])
+        if verified:
+            print(f"Verified files: {verified[1]}")
+
+
+def back_up(repository: Repository, sources: BackupSources, *, verbose: bool) -> None:
     print("Backup sources:")
     for path in sources.paths:
         print(f"  {path}")
@@ -240,7 +282,8 @@ def back_up(repository: Repository, sources: BackupSources) -> None:
     if input("Type YES to start the backup: ") != "YES":
         fail("Backup cancelled.")
 
-    repository.run(
+    print("Backing up photos and catalog...", flush=True)
+    output = repository.run(
         "backup",
         "--group-by",
         "host",
@@ -250,9 +293,13 @@ def back_up(repository: Repository, sources: BackupSources) -> None:
         ".DS_Store",
         "--",
         *map(str, sources.paths),
+        capture=not verbose,
     )
-    repository.run("check")
-    print("Backup and repository check complete. Save the snapshot ID.")
+    if not verbose:
+        snapshot = re.search(r"^snapshot [a-f0-9]+ saved.*$", output, re.MULTILINE)
+        print(snapshot[0] if snapshot else output.rstrip(), flush=True)
+    repository.run("check", *([] if verbose else ["--quiet"]))
+    print("✓ Backup and repository check complete.")
 
 
 def fail(message: str | OSError) -> NoReturn:
@@ -269,6 +316,8 @@ if __name__ == "__main__":
     except EOFError:
         fail("Backup cancelled.")
     except subprocess.CalledProcessError as error:
+        if error.stdout:
+            print(error.stdout, end="", file=sys.stderr)
         fail(
             f"Restic {error.cmd[1]} failed with exit code {error.returncode}. Keep the memory card."
         )
