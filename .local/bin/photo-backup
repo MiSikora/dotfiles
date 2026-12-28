@@ -2,20 +2,33 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TypeVar
 
 REPOSITORY_ID = "PHOTOGRAPHY_RESTIC_REPOSITORY_ID"
 DATABASE = "Photography.cocatalogdb"
-RESTIC_COMMANDS = ("snapshots", "ls", "restore", "check", "stats")
+DATED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}\.[0-9]{2}\.[0-9]{2}")
+SNAPSHOT_ID = re.compile(r"[a-f0-9]{64}")
+DAY = 86400
+HELP = """Usage: photo-backup [status|restore|--help]
+
+  photo-backup          Back up Originals and your latest Capture One catalog backup.
+  photo-backup status   Show local files, verified backups and retention status.
+  photo-backup restore  Restore files into a new folder under ~/Photography/Restore.
+  photo-backup --help   Show this help."""
 TEMP_FOLDERS = {"cache", "caches", "exports", "temp", "tmp"}
 
 
@@ -43,9 +56,7 @@ class Repository:
                 process.communicate()
                 raise
             if process.returncode:
-                raise subprocess.CalledProcessError(
-                    process.returncode, process.args, output
-                )
+                raise subprocess.CalledProcessError(process.returncode, process.args, output)
             return output or ""
 
     def read_id(self) -> str:
@@ -54,74 +65,6 @@ class Repository:
         if not isinstance(repository_id, str) or not repository_id:
             fail("Restic returned an invalid repository ID.")
         return repository_id
-
-
-@dataclass(frozen=True)
-class BackupSources:
-    originals: Path
-    database: Path
-    adjustments: Path | None
-    extras: tuple[Path, ...]
-
-    @property
-    def paths(self) -> tuple[Path, ...]:
-        adjustments = (self.adjustments,) if self.adjustments else ()
-        return (self.originals, self.database, *adjustments, *self.extras)
-
-
-def main(argv: list[str]) -> int:
-    os.umask(0o077)
-    verbose = argv[:1] == ["--verbose"]
-    if verbose:
-        argv = argv[1:]
-    if argv and argv != ["init"] and argv[0] not in (*RESTIC_COMMANDS, "cleanup"):
-        fail(
-            f"Usage: photo-backup [--verbose] [init|cleanup|{'|'.join(RESTIC_COMMANDS)}]"
-        )
-
-    if argv[:1] == ["cleanup"] and argv[1:] not in ([], ["--dry-run"]):
-        fail("Usage: photo-backup cleanup [--dry-run]")
-
-    repository = load_repository()
-    if verbose or not argv or argv[0] in ("init", "cleanup"):
-        print(f"Repository: {repository.location}", flush=True)
-
-    if argv == ["init"]:
-        if os.environ.get(REPOSITORY_ID):
-            fail("A repository is already configured.")
-        repository.run("init")
-        print(f"{REPOSITORY_ID}={repository.read_id()}")
-        return 0
-
-    expected_id = required_env(REPOSITORY_ID)
-    if repository.read_id() != expected_id:
-        fail(f"Repository ID mismatch. Check {REPOSITORY_ID} and the R2 endpoint.")
-
-    if not argv:
-        back_up(repository, load_sources(), verbose=verbose)
-    elif argv[0] == "cleanup":
-        cleanup(repository, dry_run="--dry-run" in argv, verbose=verbose)
-    elif verbose or any(
-        arg in argv
-        for arg in ("--json", "--quiet", "-q", "--verbose", "-v", "-vv", "--help", "-h")
-    ):
-        repository.run(*argv)
-    elif argv == ["snapshots"]:
-        repository.run("snapshots", "--compact")
-    elif (
-        argv[0] == "restore"
-        and len(argv) > 1
-        and not argv[1].startswith("-")
-        and not any(arg in argv for arg in ("--dry-run", "-n", "--delete"))
-    ):
-        restore(repository, argv)
-    elif argv[0] == "check":
-        repository.run(*argv, "--quiet")
-        print("✓ Repository check passed.")
-    else:
-        repository.run(*argv)
-
-    return 0
 
 
 def required_env(name: str) -> str:
@@ -147,9 +90,7 @@ def load_repository() -> Repository:
         r"https://[a-f0-9]{32}(?:\.(?:eu|us|fedramp))?\.r2\.cloudflarestorage\.com",
         endpoint,
     ):
-        fail(
-            "Set PHOTOGRAPHY_R2_ENDPOINT to the HTTPS R2 endpoint without a bucket name."
-        )
+        fail("Set PHOTOGRAPHY_R2_ENDPOINT to the HTTPS R2 endpoint without a bucket name.")
 
     return Repository(
         location=f"s3:{endpoint}/photography-backup/photo",
@@ -169,157 +110,32 @@ def photography_root() -> Path:
     return root
 
 
-def load_sources() -> BackupSources:
-    root = photography_root()
-
-    live = root / "Catalog/Photography.cocatalog"
-    if not (live / DATABASE).is_file():
-        fail(f"Capture One catalog not found: {live}")
-    if (live / "writelock").exists():
-        fail("Close Capture One and check the catalog lock before backing up.")
-
-    database = latest_database(root / "Backups")
-    adjustments = find_adjustments(database.parent, live)
-
-    library = Path.home() / "Library/Application Support/Capture One"
-    extras = []
-    for name in filter(None, os.environ.get("PHOTO_EXTRAS", "").split(",")):
-        if not re.fullmatch(r"Styles|Style Brushes|Presets[0-9]*", name):
-            fail(
-                "Check PHOTO_EXTRAS. Expected Styles, Style Brushes or a Presets folder."
-            )
-        extras.append(library / name)
-
-    return BackupSources(root / "Originals", database, adjustments, tuple(extras))
+T = TypeVar("T")
 
 
-def find_adjustments(backup: Path, live: Path) -> Path | None:
-    folder = backup / "Adjustments"
-    if folder.exists() or folder.is_symlink():
-        return folder
-    if (live / "Adjustments").exists():
-        fail(f"Missing Adjustments in {backup}. Create a fresh catalog backup.")
-    return None
+def ask(prompt: str, parse: Callable[[str], T], guidance: str) -> T:
+    while True:
+        answer = input(prompt + " ").strip()
+        try:
+            return parse(answer)
+        except (ValueError, KeyError):
+            print(guidance)
 
 
-def latest_database(backups: Path) -> Path:
-    catalog = backups / "Photography"
-    if backups.is_symlink() or catalog.is_symlink():
-        fail(f"Use a local backup folder without symbolic links: {catalog}")
-
-    # Never fall back to an older copy if the newest backup is incomplete.
-    copies = [
-        folder
-        for folder in catalog.iterdir()
-        if folder.is_dir()
-        and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}", folder.name)
-    ]
-    if not copies:
-        fail(f"No dated Capture One backup found in {catalog}.")
-
-    latest = max(copies)
-    created = datetime.strptime(latest.name, "%Y-%m-%d %H.%M.%S")
-    if not 0 <= time.time() - created.timestamp() < 24 * 60 * 60:
-        fail(
-            "Create a new catalog backup. The latest copy must be less than 24 hours old."
-        )
-
-    database = latest / DATABASE
-    if (
-        latest.is_symlink()
-        or database.is_symlink()
-        or not database.is_file()
-        or not database.stat().st_size
-    ):
-        fail(f"Expected a non-empty local catalog database at {database}.")
-    return database
+def confirm(question: str, default: bool) -> bool:
+    choices = {"y": True, "yes": True, "n": False, "no": False, "": default}
+    suffix = " [Y/n]" if default else " [y/N]"
+    return ask(question + suffix, lambda s: choices[s.lower()], "Enter Y or N.")
 
 
-def scan_folder(folder: Path, *, originals: bool) -> int:
-    if folder.is_symlink() or not folder.is_dir():
-        fail(f"Expected a local directory: {folder}")
+def choose(prompt: str, count: int, default: str = "") -> int:
+    def parse(value: str) -> int:
+        number = int(value or default)
+        if not 1 <= number <= count:
+            raise ValueError
+        return number - 1
 
-    count = 0
-    for directory, dirs, files in os.walk(folder, onerror=fail):
-        parent = Path(directory)
-        for name in dirs + files:
-            if (parent / name).is_symlink():
-                fail(f"Symbolic link in backup source: {parent / name}")
-        if originals:
-            for name in dirs:
-                if name.lower() in TEMP_FOLDERS:
-                    fail(
-                        f"Keep temporary files outside Originals. Check {parent / name}."
-                    )
-            count += sum(
-                1
-                for name in files
-                if not name.startswith(".") and (parent / name).stat().st_size
-            )
-    return count
-
-
-def restore(repository: Repository, argv: list[str]) -> None:
-    print(f"Restoring snapshot {argv[1]}...", flush=True)
-    output = repository.run(*argv, capture=True)
-
-    # Restic includes directories in the summary, but only files in the verification count.
-    summary = re.search(r"^Summary: Restored .+$", output, re.MULTILINE)
-    verified = re.search(r"^finished verifying (\d+) files? in ", output, re.MULTILINE)
-    if not summary:
-        print(output, end="")
-        return
-
-    size = re.search(r"\(([^()/]+)\)", summary[0])
-    if verified and size and "skipped" not in summary[0]:
-        unit = "file" if verified[1] == "1" else "files"
-        print(f"✓ Restored and verified {verified[1]} {unit} ({size[1]})")
-    else:
-        print(summary[0])
-        if verified:
-            print(f"Verified files: {verified[1]}")
-
-
-def back_up(repository: Repository, sources: BackupSources, *, verbose: bool) -> None:
-    print("Backup sources:")
-    for path in sources.paths:
-        print(f"  {path}")
-
-    if sources.adjustments is None:
-        print("No Adjustments folder found in the catalog or its backup.")
-
-    count = scan_folder(sources.originals, originals=True)
-    if not count:
-        fail("Originals contains no non-empty files.")
-    if sources.adjustments:
-        scan_folder(sources.adjustments, originals=False)
-    for folder in sources.extras:
-        scan_folder(folder, originals=False)
-
-    print(f"Non-empty files in Originals, including sidecars: {count}")
-    print(
-        "Check the private destination and the catalog backup date. Keep Capture One closed."
-    )
-    if input("Type YES to start the backup: ") != "YES":
-        fail("Backup cancelled.")
-
-    print("Backing up photos and catalog...", flush=True)
-    output = repository.run(
-        "backup",
-        "--group-by",
-        "host",
-        "--tag",
-        "photo",
-        "--exclude",
-        ".DS_Store",
-        "--",
-        *map(str, sources.paths),
-        capture=True,
-    )
-    if verbose:
-        print(output, end="", flush=True)
-    repository.run("check", *([] if verbose else ["--quiet"]))
-    record_success(repository, output)
+    return ask(prompt, parse, f"Enter a number from 1 to {count}.")
 
 
 @dataclass(frozen=True)
@@ -329,105 +145,624 @@ class Snapshot:
     host: str
     paths: tuple[Path, ...]
     tags: tuple[str, ...]
+    tree: str
+    root: Path | None
+    completed: int | None
+
+    @property
+    def originals(self) -> Path:
+        assert self.root is not None
+        return self.root / "Originals"
 
 
-def snapshots(repository: Repository, *ids: str) -> list[Snapshot]:
-    items = json.loads(repository.run("snapshots", "--json", *ids, capture=True))
+def photo_root(paths: tuple[Path, ...]) -> Path | None:
+    roots = [p.parent for p in paths if p.parts[-2:] == ("Photography", "Originals")]
+    if len(roots) != 1 or any(not p.is_absolute() or ".." in p.parts for p in paths):
+        return None
+    root = roots[0]
+    copies = root / "Backups/Photography"
+    databases = [
+        p
+        for p in paths
+        if p.name == DATABASE and p.parent.parent == copies and DATED.fullmatch(p.parent.name)
+    ]
+    if len(databases) != 1:
+        return None
+    allowed = {root / "Originals", databases[0], databases[0].parent / "Adjustments"}
+    # Earlier versions also backed up these Capture One settings.
+    library = root.parent / "Library/Application Support/Capture One"
+    if any(
+        p not in allowed
+        and not (
+            p.parent == library and re.fullmatch(r"Styles|Style Brushes|Presets[0-9]*", p.name)
+        )
+        for p in paths
+    ):
+        return None
+    return root
+
+
+def completion(snapshot_id: str, tags: tuple[str, ...], now: float) -> int | None:
+    if tags == ("photo",):
+        path = Path.home() / ".local/state/photo-backup" / snapshot_id
+        if not path.is_file() or path.resolve() != path:
+            return None
+        try:
+            value = float(path.read_text())
+        except (OSError, ValueError):
+            return None
+        return math.floor(value) if 1 <= value <= now else None
+    if len(tags) == 2 and "photo" in tags:
+        marker = next((t for t in tags if re.fullmatch(r"completed-[0-9]{1,12}", t)), "")
+        if marker:
+            value = int(marker.split("-")[1])
+            if 0 < value <= now:
+                return value
+    return None
+
+
+def snapshots(repo: Repository, *ids: str) -> list[Snapshot]:
+    items = json.loads(repo.run("snapshots", "--json", *ids, capture=True))
+    now = time.time()
     result = []
     for item in items:
-        if not re.fullmatch(r"[a-f0-9]{64}", item["id"]):
-            fail("Invalid snapshot ID. Cleanup stopped.")
+        sid = item["id"]
+        if not SNAPSHOT_ID.fullmatch(sid):
+            fail("Restic returned an invalid snapshot ID.")
+        paths = tuple(Path(p) for p in item["paths"])
+        root = photo_root(paths)
+        tags = tuple(item.get("tags") or ())
         result.append(
             Snapshot(
-                item["id"],
+                sid,
                 item["time"],
                 item["hostname"],
-                tuple(Path(path) for path in item["paths"]),
-                tuple(item.get("tags") or ()),
+                paths,
+                tags,
+                item["tree"],
+                root,
+                completion(sid, tags, now) if root else None,
             )
         )
     return result
 
 
-def receipt(snapshot: Snapshot) -> Path:
-    return Path.home() / ".local/state/photo-backup" / snapshot.id
+def confirmed(items: list[Snapshot]) -> list[Snapshot]:
+    return sorted(
+        (s for s in items if s.completed is not None),
+        key=lambda s: (s.completed, s.time, s.id),
+        reverse=True,
+    )
 
 
-def record_success(repository: Repository, output: str) -> None:
-    # Restic can save a partial snapshot on read errors. Only record successful runs.
-    match = re.search(r"^snapshot ([a-f0-9]+) saved", output, re.MULTILINE)
-    if not match:
-        fail("Could not identify the new snapshot. It will be kept indefinitely.")
-    saved = snapshots(repository, match[1])
-    if len(saved) != 1 or not saved[0].id.startswith(match[1]):
-        fail("Could not confirm the snapshot ID. No cleanup receipt written.")
-    path = receipt(saved[0])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pending = path.with_suffix(".tmp")
-    pending.write_text(str(time.time()))
-    pending.replace(path)
-    print(f"✓ Snapshot {match[1]} saved and checked.")
+def expired(items: list[Snapshot], now: float) -> list[Snapshot]:
+    older = [s for s in confirmed(items) if s.completed < now - 90 * DAY]
+    if not older:
+        return []
+    # Keep every snapshot tied for the most recent completion before the cutoff.
+    return [s for s in older if s.completed < older[0].completed]
 
 
-def expired_snapshots(items: list[Snapshot], root: Path, now: float) -> list[Snapshot]:
-    cutoff = now - 90 * 86400
-    older: dict[str, list[tuple[float, Snapshot]]] = {}
-    for item in items:
-        if item.tags != ("photo",) or root / "Originals" not in item.paths:
-            continue
-        path = receipt(item)
-        if not path.is_file():
-            continue
-        completed = float(path.read_text())
-        if not 0 < completed <= now:
-            fail("Invalid backup completion time. Check the system clock.")
-        if completed < cutoff:
-            older.setdefault(item.host, []).append((completed, item))
-
-    # Keep the last confirmed backup before the cutoff, even after a long gap.
-    expired: list[Snapshot] = []
-    for group in older.values():
-        anchor = max(completed for completed, _ in group)
-        expired.extend(item for completed, item in group if completed < anchor)
-    return expired
+def when(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def cleanup(repository: Repository, *, dry_run: bool, verbose: bool) -> None:
+def local_status() -> None:
     root = photography_root()
-    if not scan_folder(root / "Originals", originals=True):
-        fail("Originals is empty. Cleanup stopped.")
+    if not root.is_dir():
+        print("No local Photography folder. Run photo-backup restore to recover files.")
+        return
+    originals = root / "Originals"
+    if originals.is_dir():
+        print(f"Originals: {scan_folder(originals, originals=True)} non-empty files")
+    else:
+        print("Originals not found.")
+    live = root / "Catalog/Photography.cocatalog"
+    if (live / DATABASE).is_file():
+        state = "open or locked" if os.path.lexists(live / "writelock") else "present"
+        print(f"Working catalog: {state}")
+    else:
+        print("Working catalog not found.")
+    folder = root / "Backups/Photography"
+    if folder.resolve() != folder:
+        fail(f"Use a local backup folder without symbolic links: {folder}")
+    copies = (
+        sorted(p.name for p in folder.iterdir() if DATED.fullmatch(p.name))
+        if folder.is_dir()
+        else []
+    )
+    print(f"Local catalog backups: {len(copies)}")
+    if copies:
+        print(f"Latest local copy: {copies[-1]}. Check that it includes your last edits.")
+    else:
+        print("Create a Capture One catalog backup before the next upload.")
 
-    items = snapshots(repository)
-    selected = expired_snapshots(items, root, time.time())
+
+def status(items: list[Snapshot]) -> None:
+    verified = confirmed(items)
+    print("Last successful backup:", when(verified[0].completed) if verified else "none confirmed")
+    print(f"Verified backups: {len(verified)}")
+    if len(verified) != len(items):
+        print(f"Unconfirmed or unrelated snapshots left untouched: {len(items) - len(verified)}")
+    print(f"Expired backups eligible for removal: {len(expired(items, time.time()))}")
+
+
+def check_closed(live: Path) -> None:
+    database = live / DATABASE
+    if database.resolve() != database or not database.is_file():
+        fail(f"Expected a local Capture One catalog at {live}.")
+    if os.path.lexists(live / "writelock"):
+        fail("Close Capture One and check the catalog lock before backing up.")
+
+
+def scan_folder(folder: Path, *, originals: bool, filesizes: dict[Path, int] | None = None) -> int:
+    if folder.resolve() != folder or not folder.is_dir():
+        fail(f"Expected a local directory: {folder}")
+    count = 0
+    for directory, dirs, files in os.walk(folder, onerror=fail):
+        parent = Path(directory)
+        for name in dirs:
+            if (parent / name).is_symlink():
+                fail(f"Symbolic link in backup source: {parent / name}")
+            if originals and name.lower() in TEMP_FOLDERS:
+                fail(f"Keep temporary files outside Originals. Check {parent / name}.")
+        for name in files:
+            meta = (parent / name).lstat()
+            if not stat.S_ISREG(meta.st_mode):
+                fail(f"Expected a regular file in backup source: {parent / name}")
+            if filesizes is not None and name != ".DS_Store":
+                filesizes[parent / name] = meta.st_size
+            if not name.startswith(".") and meta.st_size:
+                count += 1
+    return count
+
+
+@dataclass(frozen=True)
+class LocalCopy:
+    folder: Path
+    # Names are relative to the dated folder. Each value identifies one exact entry.
+    entries: dict[Path, tuple[int, ...]]
+
+
+def fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_nlink,
+    )
+
+
+def raise_walk_error(error: OSError) -> NoReturn:
+    raise error
+
+
+def inspect_copy(folder: Path) -> LocalCopy | None:
+    entries = {}
+    try:
+        if folder.resolve() != folder or not folder.is_dir():
+            return None
+        datetime.strptime(folder.name, "%Y-%m-%d %H.%M.%S")
+        for directory, dirs, files, fd in os.fwalk(folder, onerror=raise_walk_error):
+            here = Path(directory).relative_to(folder)
+            meta = os.fstat(fd)
+            entries[here] = fingerprint(meta)
+            if here == Path(".") and (
+                DATABASE not in files
+                or set(dirs) - {"Adjustments"}
+                or set(files) - {DATABASE, ".DS_Store"}
+            ):
+                return None
+            for name in dirs + files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if info.st_dev != meta.st_dev or not (
+                    stat.S_ISDIR(info.st_mode)
+                    or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                ):
+                    return None
+                entries[here / name] = fingerprint(info)
+        if Path(DATABASE) not in entries or not entries[Path(DATABASE)][3]:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return LocalCopy(folder, entries)
+
+
+@dataclass(frozen=True)
+class BackupPlan:
+    live: Path
+    paths: tuple[Path, ...]
+    copies: tuple[LocalCopy, ...]
+    filesizes: dict[Path, int]
+
+
+def plan_backup() -> BackupPlan:
+    root = photography_root()
+    live = root / "Catalog/Photography.cocatalog"
+    check_closed(live)
+    catalog = root / "Backups/Photography"
+    if catalog.resolve() != catalog or not catalog.is_dir():
+        fail(f"Create a dated Capture One catalog backup under {catalog}.")
+    dated = sorted(p for p in catalog.iterdir() if DATED.fullmatch(p.name))
+    if not dated:
+        fail(f"No dated Capture One backup found in {catalog}.")
+    latest = dated[-1]
+    created = datetime.strptime(latest.name, "%Y-%m-%d %H.%M.%S")
+    if not 0 <= time.time() - created.timestamp() < DAY:
+        fail("Create a fresh catalog backup. The newest copy must be less than 24 hours old.")
+    database = latest / DATABASE
+    if database.resolve() != database or not database.is_file() or not database.stat().st_size:
+        fail(f"Expected a non-empty local catalog database at {database}.")
+    originals = root / "Originals"
+    filesizes = {database: database.stat().st_size}
+    count = scan_folder(originals, originals=True, filesizes=filesizes)
+    if not count:
+        fail("Originals contains no non-empty files.")
+    paths = [originals, database]
+    print(f"Originals: {count} non-empty files, including sidecars\n  {originals}")
+    print(f"Catalog database: {database}")
+    adjustments = latest / "Adjustments"
+    if os.path.lexists(adjustments):
+        count = scan_folder(adjustments, originals=False, filesizes=filesizes)
+        paths.append(adjustments)
+        print(f"Adjustments: {count} non-empty files\n  {adjustments}")
+    elif os.path.lexists(live / "Adjustments"):
+        fail(f"Missing Adjustments in {latest}. Create a fresh catalog backup.")
+    else:
+        print("Adjustments: none")
+    copies = []
+    for folder in dated:
+        copy = inspect_copy(folder)
+        if copy:
+            copies.append(copy)
+        elif folder == latest:
+            fail(f"Cannot safely track the latest catalog backup. Check its contents: {folder}")
+        else:
+            print(f"Keep local folder with unrecognized or unsafe contents: {folder}")
+    print(f"After verification, remove {len(copies)} local dated catalog backup folder(s).")
+    print("Only the newest catalog backup will be uploaded. Older local copies will be removed,")
+    print("even if they were never uploaded. Your live catalog and Originals stay in place.")
+    for copy in copies:
+        print(f"  {copy.folder}")
+    return BackupPlan(live, tuple(paths), tuple(copies), filesizes)
+
+
+def verify_plan(plan: BackupPlan) -> None:
+    check_closed(plan.live)
+    current = {}
+    scan_folder(plan.paths[0], originals=True, filesizes=current)
+    if any(plan.filesizes.get(p) != size for p, size in current.items()) or len(current) != sum(
+        p.is_relative_to(plan.paths[0]) for p in plan.filesizes
+    ):
+        fail("Originals changed. Local copies kept. Review the files and retry.")
+    if any(inspect_copy(copy.folder) != copy for copy in plan.copies):
+        fail("The local backup set changed. Local copies kept. Retry with Capture One closed.")
+
+
+def verify_files(repo: Repository, snapshot: Snapshot, plan: BackupPlan) -> None:
+    remaining = plan.filesizes.copy()
+    for line in repo.run("ls", "--json", snapshot.id, capture=True).splitlines():
+        row = json.loads(line)
+        if row.get("type") == "file":
+            path = Path(row["path"])
+            if remaining.pop(path, None) != row["size"]:
+                fail(f"Unexpected file or size in backup: {path}. Local copies kept.")
+        elif row.get("type") not in (None, "dir"):
+            fail("Unexpected entry in backup. Local copies kept.")
+    if remaining:
+        fail(f"Missing file in backup: {next(iter(remaining))}. Local copies kept.")
+
+
+def tag_verified(repo: Repository, snapshot: Snapshot, timestamp: int) -> Snapshot:
+    marker = f"completed-{timestamp}"
+    output = repo.run("tag", "--json", "--add", marker, snapshot.id, capture=True)
+    changes = [json.loads(line) for line in output.splitlines() if line.strip()]
+    ids = [
+        row["new_snapshot_id"]
+        for row in changes
+        if row.get("message_type") == "changed" and row.get("old_snapshot_id") == snapshot.id
+    ]
+    if len(ids) != 1 or not SNAPSHOT_ID.fullmatch(ids[0]):
+        fail("Restic could not confirm the tagged snapshot. Local copies kept.")
+    found = snapshots(repo, ids[0])
+    if len(found) != 1:
+        fail("Restic could not find the tagged snapshot. Local copies kept.")
+    tagged = found[0]
+    if (
+        tagged.id != ids[0]
+        or tagged.tree != snapshot.tree
+        or tagged.paths != snapshot.paths
+        or tagged.completed != timestamp
+        or set(tagged.tags) != {"photo", marker}
+    ):
+        fail("Restic could not verify the completion tag. Local copies kept.")
+    return tagged
+
+
+def remove_copy(copy: LocalCopy) -> None:
+    if inspect_copy(copy.folder) != copy:
+        fail(f"Local copy changed. Cleanup stopped at {copy.folder}.")
+    staging = Path(tempfile.mkdtemp(prefix=".photo-backup-", dir=copy.folder.parent))
+    target = staging / copy.folder.name
+    try:
+        copy.folder.rename(target)
+        staged = inspect_copy(target)
+        if staged is None:
+            fail(f"Unexpected contents. Cleanup stopped. Check {target}.")
+        # A rename may change the directory ctime, but no child may have changed.
+        expected = copy.entries.copy()
+        root = Path(".")
+        if expected[root][:3] != staged.entries[root][:3]:
+            fail(f"Local copy was replaced. Cleanup stopped. Check {target}.")
+        expected[root] = staged.entries[root]
+        if expected != staged.entries or not unlink_staged(staged):
+            fail(f"Cleanup incomplete. Check remaining files in {target}. R2 cleanup skipped.")
+        staging.rmdir()
+    except (OSError, KeyboardInterrupt):
+        print(f"Cleanup interrupted. Check {copy.folder} and {staging}.", file=sys.stderr)
+        raise
+
+
+def unlink_staged(copy: LocalCopy) -> bool:
+    # Descend by file descriptor. Only unlink files named and fingerprinted in the
+    # plan. An unexpected new entry keeps its parent alive when rmdir runs.
+    try:
+        parent_fd = os.open(copy.folder.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            folder_name = copy.folder.name
+            for directory, dirs, files, fd in os.fwalk(
+                folder_name, topdown=False, onerror=raise_walk_error, dir_fd=parent_fd
+            ):
+                relative = Path(directory).relative_to(folder_name)
+                if fingerprint(os.fstat(fd))[:3] != copy.entries[relative][:3]:
+                    return False
+                for name in files:
+                    actual = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if fingerprint(actual) != copy.entries.get(relative / name):
+                        return False
+                    os.unlink(name, dir_fd=fd)
+                for name in dirs:
+                    actual = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    expected = copy.entries.get(relative / name)
+                    if not expected or fingerprint(actual)[:3] != expected[:3]:
+                        return False
+                    os.rmdir(name, dir_fd=fd)
+            actual = os.stat(folder_name, dir_fd=parent_fd, follow_symlinks=False)
+            if fingerprint(actual)[:3] != copy.entries[Path(".")][:3]:
+                return False
+            os.rmdir(folder_name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except (KeyError, OSError):
+        return False
+    return True
+
+
+def prune_expired(repo: Repository, items: list[Snapshot]) -> None:
+    now = time.time()
+    selected = expired(items, now)
     if not selected:
-        print("No eligible snapshots. Nothing removed.")
         return
-
-    ids = [item.id for item in selected]
-    print(f"Remove {len(ids)} snapshots and prune unreferenced data:")
-    for item in selected:
-        print(f"  {item.id[:8]}  {item.time}  {item.host}")
-    print(f"Keep {len(items) - len(ids)} snapshots.")
-    repository.run("forget", "--dry-run", *ids, capture=not verbose)
-    if dry_run:
-        print("Dry run. Nothing removed.")
+    print(f"Expired R2 backups: {len(selected)}. The last backup before the 90-day cutoff stays.")
+    for s in selected:
+        print(f"  {when(s.completed)}  {s.host}  {s.id[:8]}")
+    if not confirm("Remove expired backups from R2?", False):
+        print("Expired backups kept.")
         return
-    if input("Type CLEANUP to permanently remove these snapshots: ") != "CLEANUP":
-        fail("Cleanup cancelled.")
+    repo.run("check", "--quiet")
+    current = snapshots(repo)
+    if {s.id for s in current} != {s.id for s in items} or expired(current, now) != selected:
+        fail("The snapshot list changed. Expired backups kept.")
+    repo.run("forget", "--quiet", *(s.id for s in selected))
+    repo.run("prune", "--quiet")
+    repo.run("check", "--quiet")
+    print("Expired backups removed. Repository check passed.")
 
-    flags = [] if verbose else ["--quiet"]
-    repository.run("check", *flags)
-    if {item.id for item in snapshots(repository)} != {item.id for item in items}:
-        fail("Snapshot list changed. Review the cleanup plan again.")
-    repository.run("forget", *flags, *ids)
-    repository.run("prune", *flags)
-    repository.run("check", *flags)
-    print("✓ Cleanup and repository check complete.")
+
+def back_up(repo: Repository) -> None:
+    items = snapshots(repo)
+    status(items)
+    plan = plan_backup()
+    if not confirm("Start backup?", True):
+        print("Backup cancelled.")
+        return
+    verify_plan(plan)
+    print("Backing up photos and catalog...", flush=True)
+    output = repo.run(
+        "backup",
+        "--json",
+        "--group-by",
+        "host",
+        "--tag",
+        "photo",
+        "--exclude",
+        ".DS_Store",
+        "--",
+        *map(str, plan.paths),
+        capture=True,
+    )
+    repo.run("check", "--quiet")
+    messages = [json.loads(line) for line in output.splitlines() if line.strip()]
+    ids = [m.get("snapshot_id", "") for m in messages if m.get("message_type") == "summary"]
+    if len(ids) != 1 or not SNAPSHOT_ID.fullmatch(ids[0]) or ids[0] in {s.id for s in items}:
+        fail("Restic could not identify the new snapshot. Local copies kept.")
+    saved = snapshots(repo, ids[0])
+    if (
+        len(saved) != 1
+        or saved[0].id != ids[0]
+        or saved[0].tags != ("photo",)
+        or set(saved[0].paths) != set(plan.paths)
+    ):
+        fail("Restic could not confirm the new snapshot and its sources. Local copies kept.")
+    verify_files(repo, saved[0], plan)
+    verify_plan(plan)
+    tagged = tag_verified(repo, saved[0], int(time.time()))
+    for s in confirmed(items):
+        if s.tags == ("photo",):
+            tag_verified(repo, s, s.completed)
+    print(f"Backup verified: {when(tagged.completed)}  {tagged.id[:8]}")
+    current = snapshots(repo)
+    if tagged not in current:
+        fail("The verified snapshot changed. Local copies kept.")
+    verify_plan(plan)
+    for copy in plan.copies:
+        remove_copy(copy)
+        print(f"Removed local catalog backup: {copy.folder}")
+    prune_expired(repo, current)
+
+
+def search_photos(repo: Repository, history: list[Snapshot]) -> list[tuple[Snapshot, list[Path]]]:
+    def search_term(value: str) -> str:
+        if not value:
+            raise ValueError
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            datetime.strptime(value, "%Y-%m-%d")
+        return value
+
+    term = ask(
+        "Enter a shoot date (YYYY-MM-DD) or part of a filename:",
+        search_term,
+        "Enter a valid date or part of a filename.",
+    )
+    by_date = bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", term))
+    matches: dict[Path, Snapshot] = {}
+    for s in history:
+        output = repo.run("ls", "--json", "--recursive", s.id, str(s.originals), capture=True)
+        for line in output.splitlines():
+            row = json.loads(line)
+            if row.get("type") != "file":
+                continue
+            path = Path(row["path"])
+            if not path.is_relative_to(s.originals) or ".." in path.parts:
+                fail("Restic returned a file outside Originals.")
+            relative = path.relative_to(s.originals)
+            if by_date:
+                matched = relative.name.startswith(term.replace("-", "")) or any(
+                    part.startswith(term) for part in relative.parts[:-1]
+                )
+            else:
+                matched = term.casefold() in relative.name.casefold()
+            if matched:
+                matches.setdefault(Path("Originals") / relative, s)
+    if not matches:
+        print("No matching photos found.")
+        return []
+    paths = sorted(matches)
+    for i, path in enumerate(paths, 1):
+        print(f"  {i}. {path}  (backup {when(matches[path].completed)})")
+
+    def selection(value: str) -> list[int]:
+        if value.lower() == "all":
+            return list(range(len(paths)))
+        indices = list(dict.fromkeys(int(n.strip()) - 1 for n in value.split(",")))
+        if any(i < 0 or i >= len(paths) for i in indices):
+            raise ValueError
+        return indices
+
+    selected = ask(
+        "Choose photos by number, separated by commas, or enter all:",
+        selection,
+        "Enter listed numbers separated by commas, or all.",
+    )
+    grouped: dict[Snapshot, list[Path]] = {}
+    for index in selected:
+        path = paths[index]
+        grouped.setdefault(matches[path], []).append(path)
+    return list(grouped.items())
+
+
+def restore(repo: Repository) -> None:
+    history = confirmed(snapshots(repo))
+    if not history:
+        print("No verified backups are available to restore.")
+        return
+    print(
+        "1. Entire Photography library (Originals, catalog and adjustments)\n2. Catalog and adjustments\n3. Originals\n4. Selected photos"
+    )
+    scope = choose("What would you like to restore? [1-4]", 4)
+    if scope == 3:
+        groups = search_photos(repo, history)
+        if not groups:
+            return
+    else:
+        print("Verified backups, newest first:")
+        for i, s in enumerate(history, 1):
+            print(f"  {i}. {when(s.completed)}  {s.host}  {s.id[:8]}")
+        s = history[choose("Choose a backup [1]:", len(history), "1")]
+        paths = [
+            p.relative_to(s.root)
+            for p in s.paths
+            if p.is_relative_to(s.root) and (scope == 0 or (scope == 2) == (p == s.originals))
+        ]
+        groups = [(s, paths)]
+    base = photography_root() / "Restore"
+    if base.resolve() != base:
+        fail(f"Use a local restore directory without symbolic links: {base}")
+    name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_") + uuid.uuid4().hex[:8]
+    target = base / name
+    print(f"Restore into a new folder: {target}")
+    if not confirm("Start restore?", True):
+        print("Restore cancelled.")
+        return
+    if base.resolve() != base:
+        fail(f"The restore directory changed: {base}")
+    target.mkdir(parents=True, exist_ok=False)
+    print(f"Restoring to {target}", flush=True)
+    for s, paths in groups:
+        # Restic matches Go glob patterns. Use anchored, escaped literals and keep
+        # each argument list small even for a shoot with thousands of files.
+        flags = []
+        size = 0
+        for index, path in enumerate(paths):
+            literal = "/" + "".join(("\\" if ch in "\\*?[" else "") + ch for ch in str(path))
+            flags.extend(("--include", literal))
+            size += len(os.fsencode(literal)) + 32
+            if size < 60000 and index + 1 < len(paths):
+                continue
+            repo.run(
+                "restore",
+                f"{s.id}:{s.root}",
+                "--target",
+                str(target),
+                "--verify",
+                "--overwrite",
+                "never",
+                *flags,
+                capture=True,
+            )
+            flags = []
+            size = 0
+    print(f"Restore verified. Your files are in {target}")
 
 
 def fail(message: str | OSError) -> NoReturn:
     print(message, file=sys.stderr)
     raise SystemExit(1)
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    if argv == ["--help"]:
+        print(HELP)
+        return 0
+    if argv not in ([], ["status"], ["restore"]):
+        fail(HELP)
+    repo = load_repository()
+    expected_id = required_env(REPOSITORY_ID)
+    if repo.read_id() != expected_id:
+        fail(f"Repository ID mismatch. Check {REPOSITORY_ID} and the R2 endpoint.")
+    print(f"Repository: {repo.location}", flush=True)
+    if argv == ["status"]:
+        status(snapshots(repo))
+        local_status()
+    elif argv == ["restore"]:
+        restore(repo)
+    else:
+        back_up(repo)
+    return 0
 
 
 if __name__ == "__main__":
@@ -437,12 +772,10 @@ if __name__ == "__main__":
         print("Interrupted", file=sys.stderr)
         raise SystemExit(130)
     except EOFError:
-        fail("Backup cancelled.")
+        fail("Cancelled. No further changes.")
     except subprocess.CalledProcessError as error:
         if error.stdout:
             print(error.stdout, end="", file=sys.stderr)
-        fail(
-            f"Restic {error.cmd[1]} failed with exit code {error.returncode}. Keep the memory card."
-        )
-    except (OSError, ValueError) as error:
+        fail(f"Restic {error.cmd[1]} failed with exit code {error.returncode}.")
+    except (OSError, ValueError, RuntimeError) as error:
         fail(str(error))
