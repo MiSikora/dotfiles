@@ -32,12 +32,60 @@ HELP = """Usage: photo-backup [status|restore|--help]
 TEMP_FOLDERS = {"cache", "caches", "exports", "temp", "tmp"}
 
 
+def format_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{size} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024
+
+
+def read_backup(process: subprocess.Popen, total: int) -> str:
+    assert process.stdout is not None
+    interactive = sys.stdout.isatty()
+    previous = ""
+    messages = []
+
+    def show(done: int, final: bool = False) -> None:
+        nonlocal previous
+        percent = done * 100 // total if total else 0
+        line = f"Processed: {percent:3d}%  {format_size(done)} / {format_size(total)}"
+        if done == total and not final:
+            line += "  Finalizing..."
+        if line != previous:
+            if interactive:
+                print("\r" + line.ljust(len(previous)), end="", flush=True)
+            else:
+                print(line, flush=True)
+            previous = line
+
+    try:
+        show(0)
+        for line in process.stdout:
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            if message.get("message_type") == "status":
+                show(message.get("bytes_done", 0))
+            else:
+                messages.append(line)
+                if message.get("message_type") == "summary":
+                    show(message["total_bytes_processed"], final=True)
+        process.wait()
+    finally:
+        if interactive:
+            print(flush=True)
+    return "".join(messages)
+
+
 @dataclass(frozen=True)
 class Repository:
     location: str
     credentials: dict[str, str] = field(repr=False)
 
-    def run(self, *args: str, capture: bool = False) -> str:
+    def run(
+        self, *args: str, capture: bool = False, progress_total: int | None = None
+    ) -> str:
         with subprocess.Popen(
             ["restic", *args],
             env={
@@ -45,14 +93,18 @@ class Repository:
                 "PATH": os.environ["PATH"],
                 "RESTIC_REPOSITORY": self.location,
                 **self.credentials,
+                **({"RESTIC_PROGRESS_FPS": "2"} if progress_total is not None else {}),
             },
-            stdout=subprocess.PIPE if capture else None,
+            stdout=subprocess.PIPE if capture or progress_total is not None else None,
             text=True,
         ) as process:
             try:
-                output, _ = process.communicate()
-            except KeyboardInterrupt:
-                # The terminal also sent SIGINT to restic. Let it release its lock.
+                if progress_total is not None:
+                    output = read_backup(process, progress_total)
+                else:
+                    output, _ = process.communicate()
+            except (KeyboardInterrupt, ValueError, OSError):
+                # Drain stdout so restic can finish and release its lock.
                 process.communicate()
                 raise
             if process.returncode:
@@ -582,13 +634,17 @@ def back_up(repo: Repository) -> None:
         ".DS_Store",
         "--",
         *map(str, plan.paths),
-        capture=True,
+        progress_total=sum(plan.filesizes.values()),
     )
-    repo.run("check", "--quiet")
     messages = [json.loads(line) for line in output.splitlines() if line.strip()]
     ids = [m.get("snapshot_id", "") for m in messages if m.get("message_type") == "summary"]
     if len(ids) != 1 or not SNAPSHOT_ID.fullmatch(ids[0]) or ids[0] in {s.id for s in items}:
         fail("Restic could not identify the new snapshot. Local copies kept.")
+    summary = next(m for m in messages if m.get("message_type") == "summary")
+    if "data_added_packed" in summary:
+        print(f"Added to repository: {format_size(summary['data_added_packed'])}")
+    print("Verifying backup...", flush=True)
+    repo.run("check", "--quiet")
     saved = snapshots(repo, ids[0])
     if (
         len(saved) != 1
